@@ -1,12 +1,13 @@
-# Gewoon bij Isolde - volledige installatie van de upload-server op een NUC.
-# Start dit via installeer-nuc.bat (dubbelklik).
+# Gewoon bij Isolde - installatie van IsoldeServer.exe op een (nieuwe) NUC.
+# Start dit via installeer-nuc.bat (dubbelklik). IsoldeServer.exe moet in dezelfde map staan.
 #
 # Doet alles in een keer:
-#   1. Node.js en Tailscale installeren (via winget)
-#   2. Server kopieren naar C:\IsoldeServer en afhankelijkheden installeren
-#   3. .env aanmaken (sleutels + uploadmap)
-#   4. Server automatisch laten starten bij inloggen + nachtelijke back-up inplannen
+#   1. Tailscale installeren (via winget) als het er nog niet is
+#   2. IsoldeServer.exe naar C:\IsoldeServer zetten
+#   3. .env aanmaken (sleutels + uploadmap + back-upaccount)
+#   4. De server automatisch laten starten bij inloggen (met taakbalkicoon)
 #   5. Tailscale koppelen en Funnel aanzetten
+# De nachtelijke back-up zit in de server zelf; Node en npm zijn niet nodig.
 
 $ErrorActionPreference = "Stop"
 
@@ -15,7 +16,6 @@ function Ok($t)         { Write-Host "   OK: $t" -ForegroundColor Green }
 function Waarschuw($t)  { Write-Host "   LET OP: $t" -ForegroundColor Yellow }
 function Ververs-Pad    { $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User") }
 
-# Adminrechten nodig voor het installeren van programma's
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
   Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
@@ -27,24 +27,23 @@ try {
   Write-Host "Gewoon bij Isolde - upload-server installeren" -ForegroundColor Magenta
 
   $doel = "C:\IsoldeServer"
+  $exe = Join-Path $doel "IsoldeServer.exe"
   $poort = 3747
+  $bron = (Resolve-Path $PSScriptRoot).Path.TrimEnd('\')
+  $bronExe = Join-Path $bron "IsoldeServer.exe"
+  if (-not (Test-Path $bronExe)) { $bronExe = Join-Path $bron "dist\IsoldeServer.exe" }
+  if (-not (Test-Path $bronExe) -and -not (Test-Path $exe)) {
+    throw "IsoldeServer.exe niet gevonden. Zet het bestand in dezelfde map als dit script."
+  }
 
-  # -- 1. Programma's --
-  Stap "1/6  Node.js en Tailscale installeren"
+  # -- 1. Tailscale ----------------------------------------------------------
+  Stap "1/5  Tailscale"
   Ververs-Pad
-  if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-    throw "winget niet gevonden. Installeer 'App Installer' uit de Microsoft Store en start dit opnieuw."
-  }
-  if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    winget install --id OpenJS.NodeJS.LTS -e --silent --accept-package-agreements --accept-source-agreements
-    Ververs-Pad
-  }
-  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw "Node.js installeren is mislukt. Installeer het handmatig van https://nodejs.org en start dit opnieuw." }
-  $node = (Get-Command node).Source
-  Ok "Node.js: $(& $node --version)"
-
   $ts = (Get-Command tailscale -ErrorAction SilentlyContinue).Source
   if (-not $ts -and -not (Test-Path "C:\Program Files\Tailscale\tailscale.exe")) {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+      throw "winget niet gevonden. Installeer Tailscale handmatig van https://tailscale.com/download en start dit opnieuw."
+    }
     winget install --id Tailscale.Tailscale -e --silent --accept-package-agreements --accept-source-agreements
     Ververs-Pad
   }
@@ -53,18 +52,32 @@ try {
   if (-not (Test-Path $ts)) { throw "Tailscale installeren is mislukt. Installeer het handmatig van https://tailscale.com/download en start dit opnieuw." }
   Ok "Tailscale gevonden"
 
-  # -- 2. Bestanden --
-  Stap "2/6  Server kopieren naar $doel"
-  $bron = (Resolve-Path $PSScriptRoot).Path.TrimEnd('\')
-  if ($bron -ne $doel) {
-    New-Item -ItemType Directory -Force $doel | Out-Null
-    robocopy $bron $doel /E /XD node_modules uploads /NFL /NDL /NJH /NJS | Out-Null
-  }
-  Ok "Bestanden staan in $doel"
+  # -- 2. Programma ----------------------------------------------------------
+  Stap "2/5  Server neerzetten in $doel"
+  # Een draaiende (oude) server eerst stoppen, anders is het bestand in gebruik
+  Stop-ScheduledTask -TaskName "Isolde Upload Server" -ErrorAction SilentlyContinue
+  Get-Process IsoldeServer -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like '*tray.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  Start-Sleep -Seconds 1
+  New-Item -ItemType Directory -Force $doel | Out-Null
+  if (Test-Path $bronExe) { Copy-Item $bronExe $exe -Force }
+  Ok "IsoldeServer.exe staat klaar"
 
-  # -- 3. Instellingen (.env) --
-  Stap "3/6  Instellingen"
+  # De oude opzet (nachtelijke taak met Node) is niet meer nodig: de back-up zit nu in de server
+  if (Get-ScheduledTask -TaskName "Isolde Nachtelijke Backup" -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName "Isolde Nachtelijke Backup" -Confirm:$false
+    Ok "Oude back-uptaak verwijderd (de server maakt nu zelf elke nacht een back-up)"
+  }
+  if (Get-Command pm2 -ErrorAction SilentlyContinue) {
+    Waarschuw "PM2 gevonden. Stop de oude server daarin met: pm2 delete all   (en pm2 save), anders botsen ze op poort $poort."
+  }
+
+  # -- 3. Instellingen (.env) -----------------------------------------------
+  Stap "3/5  Instellingen"
   $envPad = Join-Path $doel ".env"
+  $bronEnv = Join-Path $bron ".env"
+  if (-not (Test-Path $envPad) -and (Test-Path $bronEnv)) { Copy-Item $bronEnv $envPad }
   if (Test-Path $envPad) {
     Ok ".env bestaat al en wordt gebruikt"
   } else {
@@ -84,60 +97,42 @@ try {
   $uploadMap = ((Get-Content $envPad | Where-Object { $_ -match '^\s*UPLOAD_MAP\s*=' } | Select-Object -First 1) -replace '^\s*UPLOAD_MAP\s*=\s*','').Trim().Trim('"')
   if ($uploadMap) {
     try { New-Item -ItemType Directory -Force $uploadMap | Out-Null; Ok "Uploadmap: $uploadMap" }
-    catch { Waarschuw "Uploadmap $uploadMap is nu niet bereikbaar (NAS niet gekoppeld?). De server maakt hem aan zodra hij beschikbaar is." }
+    catch { Waarschuw "Uploadmap $uploadMap is nu niet bereikbaar (NAS niet gekoppeld?). De health-pagina meldt dit zolang het zo is." }
   }
 
-  # -- 4. Afhankelijkheden --
-  Stap "4/6  Afhankelijkheden installeren (kan een paar minuten duren)"
-  Push-Location $doel
-  npm install --no-audit --no-fund
-  if ($LASTEXITCODE -ne 0) { Pop-Location; throw "npm install is mislukt." }
-  Pop-Location
-  Ok "Klaar"
-
-  # -- 5. Automatisch starten + back-up --
-  Stap "5/6  Automatisch starten en nachtelijke back-up inplannen"
+  # -- 4. Automatisch starten -------------------------------------------------
+  Stap "4/5  Automatisch starten bij inloggen"
   $gebruiker = "$env:USERDOMAIN\$env:USERNAME"
   $principal = New-ScheduledTaskPrincipal -UserId $gebruiker -LogonType Interactive -RunLevel Limited
-
-  function Maak-Taak($naam, $scriptNaam, $trigger, $instellingen) {
-    $arg = "-NoProfile -WindowStyle Hidden -Command `"Set-Location '$doel'; & '$node' $scriptNaam *>> '$doel\${scriptNaam}.log'`""
-    $actie = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg -WorkingDirectory $doel
-    Register-ScheduledTask -TaskName $naam -Action $actie -Trigger $trigger -Settings $instellingen -Principal $principal -Force | Out-Null
-  }
-
-  $serverInst = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+  $inst = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
-  Maak-Taak "Isolde Upload Server" "server.js" (New-ScheduledTaskTrigger -AtLogOn -User $gebruiker) $serverInst
+  $actie = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $doel
+  Register-ScheduledTask -TaskName "Isolde Upload Server" -Action $actie -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $gebruiker) `
+    -Settings $inst -Principal $principal -Force | Out-Null
+  Ok "Taak aangemaakt: de server start bij inloggen en herstart zichzelf na een crash"
 
-  $backupInst = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)
-  Maak-Taak "Isolde Nachtelijke Backup" "backup.js" (New-ScheduledTaskTrigger -Daily -At "00:00") $backupInst
-  Ok "Taken aangemaakt (server start bij inloggen, back-up elke nacht om 00:00)"
-
-  # Een server mag niet in slaapstand
   powercfg /change standby-timeout-ac 0 | Out-Null
   powercfg /change hibernate-timeout-ac 0 | Out-Null
   Ok "Slaapstand uitgezet (netstroom)"
 
-  # Oude server stoppen als die nog draait en nieuwe starten
-  Stop-ScheduledTask -TaskName "Isolde Upload Server" -ErrorAction SilentlyContinue
   Start-ScheduledTask -TaskName "Isolde Upload Server"
-  Start-Sleep -Seconds 5
+  Start-Sleep -Seconds 6
   try {
     $h = Invoke-RestMethod "http://localhost:$poort/health" -TimeoutSec 5
-    Ok "Server draait ($($h.status))"
+    Ok "Server draait (status: $($h.status))"
+    foreach ($m in @($h.meldingen)) { if ($m) { Waarschuw $m } }
   } catch {
-    Waarschuw "Server reageert nog niet op poort $poort. Kijk in $doel\server.js.log"
+    Waarschuw "Server reageert nog niet op poort $poort. Kijk in $doel\IsoldeServer.log"
   }
 
-  # Test-backup
-  Push-Location $doel
-  & $node backup.js
-  if ($LASTEXITCODE -ne 0) { Waarschuw "Test-backup mislukt (zie melding hierboven)." }
-  Pop-Location
+  # Test-back-up (de server schrijft de uitkomst naar het logboek)
+  Write-Host "   Test-back-up uitvoeren..."
+  Start-Process $exe -ArgumentList "--backup" -Wait
+  $log = Join-Path $doel "IsoldeServer.log"
+  if (Test-Path $log) { Get-Content $log -Encoding UTF8 -Tail 3 | ForEach-Object { Write-Host "   $_" } }
 
-  # -- 6. Tailscale --
-  Stap "6/6  Tailscale koppelen"
+  # -- 5. Tailscale ------------------------------------------------------------
+  Stap "5/5  Tailscale koppelen"
   Write-Host "   Wil je hetzelfde adres houden als de oude NUC? Verwijder de oude dan eerst op"
   Write-Host "   https://login.tailscale.com/admin/machines en geef deze computer dezelfde naam."
   $hn = (Read-Host "   Naam in Tailscale (leeg = niet wijzigen)").Trim()
@@ -149,6 +144,8 @@ try {
 
   Write-Host ""
   Write-Host "Klaar!" -ForegroundColor Green
+  Write-Host "  - Het icoon in de taakbalk laat zien of de server draait (groen/oranje/rood)."
+  Write-Host "    Staat het in het ^-menu? Sleep het naar de taakbalk om het altijd te zien."
   Write-Host "  - Staat hierboven een adres (https://....ts.net)? Vul dat in de app in bij Meer > Bewijsstukken (NUC)"
   Write-Host "    als het anders is dan het oude adres. Dezelfde API_KEY betekent dat je die niet hoeft aan te passen."
   Write-Host "  - Zie je een melding over Funnel inschakelen? Open de link, sta het toe en start dit bestand opnieuw."

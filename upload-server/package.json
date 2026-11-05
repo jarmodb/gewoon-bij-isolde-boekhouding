@@ -1,14 +1,18 @@
 {
   "name": "isolde-upload-server",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "bouw": "node bouw-exe.mjs"
   },
   "dependencies": {
     "dotenv": "^16.4.5",
     "express": "^4.18.3",
-    "multer": "^1.4.5-lts.1",
-    "puppeteer": "^22.0.0"
+    "multer": "^2.5.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "postject": "^1.0.0-alpha.6"
   }
 }
