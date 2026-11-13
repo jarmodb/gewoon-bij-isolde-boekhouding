@@ -76,24 +76,41 @@ $mSluit.add_Click({ $ni.Visible = $false; $ctx.ExitThread() })
 $ni.ContextMenuStrip = $menu
 
 $script:laatsteToestand = ''
+$script:geenVerbinding = 0
+$script:laatsteStart = [DateTime]::MinValue
+$bewustMarker = ''
+if ($StopFlag) { $bewustMarker = Join-Path (Split-Path $StopFlag) 'bewust-gestopt' }
 
 function Ververs {
   $toestand = 'rood'
   $tekst = 'Server draait niet'
   $detail = 'Server draait niet'
+  $zonderVerbinding = $true
   try {
     $r = Invoke-WebRequest -Uri ('http://127.0.0.1:' + $Port + '/health') -UseBasicParsing -TimeoutSec 3
+    $zonderVerbinding = $false
     $j = $r.Content | ConvertFrom-Json
     if ($j.status -eq 'ok') {
       $toestand = 'groen'; $tekst = 'Server online'; $detail = 'Alles in orde'
     } else {
       $toestand = 'oranje'; $tekst = 'Server online, let op'
-      $detail = (@($j.meldingen) -join '; ')
+      $detail = (@($j.messages) -join '; ')
     }
   } catch {
     if ($_.Exception.Response) {
+      $zonderVerbinding = $false
       $toestand = 'rood'; $tekst = 'Server heeft een probleem'; $detail = 'Zie de health-pagina'
     }
+  }
+
+  # Server automatisch herstarten als hij ongevraagd is uitgevallen (niet als hij bewust is afgesloten)
+  if ($zonderVerbinding) { $script:geenVerbinding++ } else { $script:geenVerbinding = 0 }
+  $bewust = ($bewustMarker -and (Test-Path $bewustMarker))
+  if ($script:geenVerbinding -ge 3 -and -not $bewust -and $ExePath -and (Test-Path $ExePath) -and
+      ((Get-Date) - $script:laatsteStart).TotalSeconds -gt 30) {
+    $script:laatsteStart = Get-Date
+    Start-Process $ExePath
+    $ni.ShowBalloonTip(4000, 'Isolde server', 'De server was uitgevallen en is opnieuw gestart.', 'Warning')
   }
 
   $ni.Icon = $iconen[$toestand]

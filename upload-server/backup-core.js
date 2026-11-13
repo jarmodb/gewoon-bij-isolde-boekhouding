@@ -12,11 +12,11 @@ const BEWAAR_DAGEN = 90;
 export const backupMap = (uploadMap) => path.join(path.dirname(uploadMap), "data-backups");
 
 // Datum van de nieuwste back-up (Date) of null
-export function laatsteBackup(uploadMap) {
+export async function laatsteBackup(uploadMap) {
   try {
-    const nieuwste = fs.readdirSync(backupMap(uploadMap))
+    const nieuwste = (await fs.promises.readdir(backupMap(uploadMap)))
       .filter(n => /^backup_.*\.json$/.test(n)).sort().pop();
-    return nieuwste ? fs.statSync(path.join(backupMap(uploadMap), nieuwste)).mtime : null;
+    return nieuwste ? (await fs.promises.stat(path.join(backupMap(uploadMap), nieuwste))).mtime : null;
   } catch { return null; }
 }
 

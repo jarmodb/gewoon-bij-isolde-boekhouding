@@ -11,7 +11,11 @@ dubbelklik `bouw-exe.bat`. Het resultaat staat in `dist\IsoldeServer.exe` (~90 M
 
 **Installeren op de NUC:** zet `IsoldeServer.exe`, `installeer-nuc.bat` en `installeer-nuc.ps1`
 in één map en dubbelklik `installeer-nuc.bat`. Het script installeert Tailscale, zet de server in
-`C:\IsoldeServer`, vraagt om de sleutels, laat de server starten bij inloggen en zet Tailscale Funnel aan.
+`C:\IsoldeServer`, vraagt om de sleutels, maakt twee Windows-taken (de server en het taakbalkicoon, beide
+bij inloggen) en zet Tailscale Funnel aan. Het icoon draait los van de server en start hem automatisch opnieuw
+als hij ongevraagd uitvalt (na ~15 seconden); na "Server afsluiten" via het icoon blijft hij uit.
+Alleen dubbelklikken op `IsoldeServer.exe` start de server wel, maar installeert niets: dan start hij niet vanzelf
+na een herstart en moet er een `.env` naast de exe staan.
 
 **Bijwerken naar een nieuwe versie:** draai `installeer-nuc.bat` opnieuw met de nieuwe exe ernaast.
 De `.env` en het logboek blijven staan.
@@ -31,19 +35,37 @@ Wat de exe zelf doet:
 `GET /health` vereist geen sleutel en geeft JSON:
 
 ```json
-{"status":"ok","versie":"2.0.0","uptimeSeconden":1234,"uploadMapBereikbaar":true,
- "laatsteBackup":"2026-11-05T00:00:07.000Z","meldingen":[]}
+{"status":"ok","server":"Gewoon bij Isolde upload server","version":"2.1.0","uptimeSeconds":1234,
+ "uploadFolderWritable":true,"diskSpaceOk":true,"lastBackup":"2026-11-05T00:00:07.000Z","messages":[]}
 ```
 
 | status | HTTP | betekenis |
 |---|---|---|
 | `ok` | 200 | alles in orde |
-| `waarschuwing` | 200 | draait, maar er staat een melding in `meldingen` (back-up > 36 uur oud of mislukt) |
-| `fout` | 503 | uploadmap/NAS niet bereikbaar, uploaden werkt niet |
+| `waarschuwing` | 200 | draait, maar er staat een melding in `messages` (back-up > 36 uur oud of mislukt) |
+| `fout` | 503 | uploadmap/NAS niet schrijfbaar, of minder dan 1 GB vrij (instelbaar met `MIN_VRIJE_RUIMTE_MB` in `.env`) |
 
-Een monitor die alleen op HTTP-code let, ziet alleen `fout`. Gebruik een keyword-check op `"status":"ok"`
-om ook waarschuwingen te melden. Monitor het **publieke** Funnel-adres vanaf een computer die niet in het
-Tailscale-netwerk zit: zo zie je ook als alleen de Funnel stuk is.
+Het antwoord bevat nooit paden, bestandsnamen, namen of aantallen uploads. Het resultaat wordt 10 seconden
+bewaard en elke controle heeft een time-out van 3 seconden, zodat een hangende NAS de server niet blokkeert.
+Start en stop van de server staan met tijdstip in `IsoldeServer.log`.
+
+Een monitor die alleen op de HTTP-code let, ziet alleen `fout`. Gebruik een keyword-check op `"status":"ok"`
+om ook waarschuwingen te melden.
+
+**Adres voor een monitor in het lokale netwerk:** `http://<IP van deze NUC>:3747/health`. Het installatiescript
+zet hiervoor een Windows Firewall-regel (alleen het lokale netwerk, of alleen het IP van je monitor) en toont
+het adres aan het eind. Geef de NUC een vast IP of een DHCP-reservering in je router.
+
+Let op: de Tailscale Funnel maakt deze server (en dus ook `/health`) bereikbaar vanaf internet, omdat de app
+op telefoons buiten het netwerk bonnen moet uploaden. Gebruik voor monitoring het LAN-adres. Wil je ook weten of
+de Funnel zelf werkt, monitor dan het publieke adres vanaf een computer die niet in het Tailscale-netwerk zit.
+
+## Oude Node-versie op dezelfde NUC
+
+`installeer-nuc.bat` ruimt de oude Node-opzet zelf op, zodat er niets dubbel draait: de PM2-apps
+`isolde-upload` en `isolde-backup`, geplande taken die `server.js`/`backup.js` of `start.bat` starten,
+opstartsnelkoppelingen naar `start.bat`, en een los draaiende `node` op poort 3747. De `.env` van de oude
+server wordt overgenomen (zelfde sleutels en uploadmap). De bonnen en back-ups staan op de NAS en blijven staan.
 
 ## Handmatig draaien of ontwikkelen (met Node)
 

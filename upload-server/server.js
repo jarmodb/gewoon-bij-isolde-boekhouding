@@ -20,7 +20,7 @@ import sea from "node:sea";
 import { runBackup, laatsteBackup } from "./backup-core.js";
 import { TRAY_SCRIPT } from "./tray-script.js";
 
-const VERSIE = "2.0.0";
+const VERSIE = "2.1.0";
 const IS_EXE = sea.isSea();
 const BASE_DIR = IS_EXE ? path.dirname(process.execPath) : path.dirname(fileURLToPath(import.meta.url));
 
@@ -49,7 +49,12 @@ const STOP_FLAG  = path.join(BASE_DIR, "stop.flag");
 // Aparte alleen-lezen sleutel voor het delen van bewijsstukken (bijv. met de boekhouder).
 const VIEWER_KEY = process.env.VIEWER_KEY || "";
 
-if (process.argv.includes("--backup")) {
+const scriptIdx = process.argv.indexOf("--schrijf-icoonscript");
+if (scriptIdx !== -1) {
+  // Voor het installatiescript: schrijft het taakbalkicoon-script naar schijf zodat het een eigen taak kan krijgen
+  fs.writeFileSync(process.argv[scriptIdx + 1], "﻿" + TRAY_SCRIPT, "utf8");
+  process.exit(0);
+} else if (process.argv.includes("--backup")) {
   runBackup({ uploadMap: UPLOAD_MAP })
     .then(() => process.exit(0))
     .catch(e => { console.error("Backup mislukt:", e.message); process.exit(1); });
@@ -82,29 +87,59 @@ function startServer() {
   // ── Health (publiek, geen auth) — voor taakbalkicoon en network monitor ────
   // HTTP 200 + "status":"ok"           alles in orde
   // HTTP 200 + "status":"waarschuwing" draait, maar er is iets aan de hand (bijv. back-up te oud)
-  // HTTP 503 + "status":"fout"         uploadmap/NAS niet bereikbaar, uploaden werkt niet
-  app.get("/health", (req, res) => {
+  // HTTP 503 + "status":"fout"         uploadmap/NAS niet schrijfbaar of schijf bijna vol
+  // Geen paden, bestandsnamen of aantallen in het antwoord. Goedkoop: resultaat wordt 10 sec bewaard
+  // en elke controle heeft een time-out, zodat een hangende NAS de server niet blokkeert.
+  const MIN_VRIJ_MB = Number(process.env.MIN_VRIJE_RUIMTE_MB) || 1024;
+  const metTimeout = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("timeout")), ms))]);
+  let gezondheidCache = { t: 0, data: null };
+
+  async function bepaalGezondheid() {
+    if (gezondheidCache.data && Date.now() - gezondheidCache.t < 10000) return gezondheidCache.data;
     const meldingen = [];
+
     let mapOk = true;
-    try { fs.accessSync(UPLOAD_MAP, fs.constants.W_OK); } catch { mapOk = false; }
-    if (!mapOk) meldingen.push("Uploadmap niet bereikbaar (NAS offline?)");
+    try { await metTimeout(fs.promises.access(UPLOAD_MAP, fs.constants.W_OK), 3000); } catch { mapOk = false; }
+    if (!mapOk) meldingen.push("Uploadmap niet bereikbaar of niet schrijfbaar (NAS offline?)");
 
-    const laatste = laatsteBackup(UPLOAD_MAP);
+    let ruimteOk = true;
+    if (mapOk) {
+      try {
+        const s = await metTimeout(fs.promises.statfs(UPLOAD_MAP), 3000);
+        if (s.bavail * s.bsize < MIN_VRIJ_MB * 1048576) { ruimteOk = false; meldingen.push("Schijf bijna vol"); }
+      } catch { /* ruimte niet te bepalen: geen reden voor een fout */ }
+    }
+
+    let laatste = null;
+    try { laatste = await metTimeout(laatsteBackup(UPLOAD_MAP), 3000); } catch { /* onbekend */ }
     const uurGeleden = laatste ? (Date.now() - laatste.getTime()) / 3600000 : null;
-    if (status.backupFout) meldingen.push("Laatste back-up mislukt: " + status.backupFout);
-    else if (uurGeleden === null) meldingen.push("Nog geen back-up gemaakt");
-    else if (uurGeleden > 36) meldingen.push(`Laatste back-up is ${Math.floor(uurGeleden / 24)} dagen oud`);
+    const waarschuwingen = [];
+    if (status.backupFout) waarschuwingen.push("Laatste back-up mislukt: " + status.backupFout);
+    else if (uurGeleden === null) waarschuwingen.push("Nog geen back-up gemaakt");
+    else if (uurGeleden > 36) waarschuwingen.push(`Laatste back-up is ${Math.floor(uurGeleden / 24)} dagen oud`);
 
-    const toestand = !mapOk ? "fout" : meldingen.length ? "waarschuwing" : "ok";
-    res.status(toestand === "fout" ? 503 : 200).json({
-      status: toestand,
-      server: "Gewoon bij Isolde upload server",
-      versie: VERSIE,
-      uptimeSeconden: Math.round((Date.now() - startTijd) / 1000),
-      uploadMapBereikbaar: mapOk,
-      laatsteBackup: laatste ? laatste.toISOString() : null,
-      meldingen,
-    });
+    const alles = [...meldingen, ...waarschuwingen];
+    const toestand = (!mapOk || !ruimteOk) ? "fout" : alles.length ? "waarschuwing" : "ok";
+    const data = {
+      code: toestand === "fout" ? 503 : 200,
+      body: {
+        status: toestand,
+        server: "Gewoon bij Isolde upload server",
+        version: VERSIE,
+        uptimeSeconds: Math.round((Date.now() - startTijd) / 1000),
+        uploadFolderWritable: mapOk,
+        diskSpaceOk: ruimteOk,
+        lastBackup: laatste ? laatste.toISOString() : null,
+        messages: alles,
+      },
+    };
+    gezondheidCache = { t: Date.now(), data };
+    return data;
+  }
+
+  app.get("/health", async (req, res) => {
+    const { code, body } = await bepaalGezondheid();
+    res.status(code).json(body);
   });
 
   // API-key authenticatie (header voor uploads, query param voor bestandsweergave)
@@ -246,8 +281,9 @@ function startServer() {
     volgende.setHours(24, 0, 5, 0);
     setTimeout(async () => { await doeBackup(); planVolgende(); }, volgende - Date.now());
   };
-  const laatste = laatsteBackup(UPLOAD_MAP);
-  if (!laatste || laatste.toDateString() !== new Date().toDateString()) setTimeout(doeBackup, 30000);
+  laatsteBackup(UPLOAD_MAP).then((laatste) => {
+    if (!laatste || laatste.toDateString() !== new Date().toDateString()) setTimeout(doeBackup, 30000);
+  });
   planVolgende();
 
   // ── Afsluiten (via signaal of via het taakbalkicoon) ───────────────────────
@@ -258,7 +294,18 @@ function startServer() {
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
-  setInterval(() => { if (fs.existsSync(STOP_FLAG)) { try { fs.unlinkSync(STOP_FLAG); } catch { /* al weg */ } shutdown(); } }, 2000);
+  process.on("exit", (code) => console.log(`Server gestopt (code ${code})`));
+  process.on("uncaughtException", (e) => { console.error("Onverwachte fout:", e.stack || e.message); process.exit(1); });
+  process.on("unhandledRejection", (e) => console.error("Onverwachte afgewezen belofte:", (e && e.stack) || e));
+  // De marker vertelt het taakbalkicoon dat de server bewust is afgesloten en dus niet automatisch herstart moet worden
+  const BEWUST_MARKER = path.join(BASE_DIR, "bewust-gestopt");
+  try { fs.unlinkSync(BEWUST_MARKER); } catch { /* geen marker */ }
+  setInterval(() => {
+    if (!fs.existsSync(STOP_FLAG)) return;
+    try { fs.unlinkSync(STOP_FLAG); } catch { /* al weg */ }
+    try { fs.writeFileSync(BEWUST_MARKER, new Date().toISOString()); } catch { /* marker is een extraatje */ }
+    shutdown();
+  }, 2000);
 
   // ── Taakbalkicoon ──────────────────────────────────────────────────────────
   const wilTray = process.platform === "win32" && !process.argv.includes("--geen-tray") && (IS_EXE || process.argv.includes("--tray"));
@@ -276,7 +323,10 @@ function startServer() {
         "-LogPath", IS_EXE ? LOG_PAD : "",
         "-UploadMap", UPLOAD_MAP,
         "-StopFlag", STOP_FLAG,
-      ], { windowsHide: true, detached: true, stdio: "ignore" });
+      ], { windowsHide: true, detached: true, stdio: ["ignore", "ignore", "pipe"] });
+      kind.stderr.on("data", (d) => console.warn("Taakbalkicoon:", String(d).trim()));
+      kind.on("error", (e) => console.warn("Taakbalkicoon starten mislukt:", e.message));
+      kind.on("exit", (code) => { if (code) console.warn("Taakbalkicoon gestopt met code", code); });
       kind.unref();
     } catch (e) {
       console.warn("Taakbalkicoon starten mislukt:", e.message);

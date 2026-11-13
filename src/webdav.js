@@ -14,7 +14,7 @@ function schoonNaam(s) {
     .slice(0, 25);
 }
 
-export async function uploadNaarNAS(bestand, type, datum, bedrag, naam, omschrijving) {
+export async function uploadNaarNAS(bestand, type, datum, bedrag, naam, omschrijving, submap = "") {
   const { serverUrl, apiKey } = getNucConfig();
   if (!serverUrl || !apiKey) {
     throw new Error("NUC server nog niet ingesteld — vul de URL en API-key in via Meer → Bewijsstukken.");
@@ -23,7 +23,7 @@ export async function uploadNaarNAS(bestand, type, datum, bedrag, naam, omschrij
   const ext = bestand.name.split(".").pop().toLowerCase();
   const jaar = datum.slice(0, 4);
   const maand = datum.slice(5, 7);
-  const bedragStr = Math.round(parseFloat(bedrag) || 0) + "euro";
+  const bedragStr = (parseFloat(bedrag) || 0) > 0 ? Math.round(parseFloat(bedrag)) + "euro" : "";
   const uniek = Math.random().toString(36).slice(2, 6);
 
   // Bestandsnaam: 2026-06-01_inkomen_Marie-Jansen_Manicure_35euro_a1b2.jpg
@@ -33,7 +33,7 @@ export async function uploadNaarNAS(bestand, type, datum, bedrag, naam, omschrij
 
   const formData = new FormData();
   // Tekstvelden VOOR het bestand zodat multer ze beschikbaar heeft in de filename callback
-  formData.append("pad", `${jaar}/${maand}`);
+  formData.append("pad", `${submap ? submap + "/" : ""}${jaar}/${maand}`);
   formData.append("bestandsnaam", bestandsnaam);
   formData.append("bestand", bestand);
 
