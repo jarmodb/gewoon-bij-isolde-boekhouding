@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, Component } from "react";
 import * as XLSX from "xlsx";
-import { loadAll, saveAll, subscribeToChanges, supabase } from "./storage.js";
+import { loadAll, saveAll, subscribeToChanges, zetBekendeVersie, supabase } from "./storage.js";
 import { uploadNaarNAS, getBewijsstukUrl, getDeelbareBewijsstukUrl, getNucConfig, setNucConfig } from "./webdav.js";
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -39,6 +39,18 @@ const lokaleDatum = (d = new Date()) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 const TODAY = lokaleDatum();
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// Toont HTML (factuur, planning, visitekaartje) in een nieuw venster. Geeft een al geopend venster mee
+// als er eerst nog iets moet gebeuren: telefoons blokkeren een venster dat pas na wachten wordt geopend.
+const openHtmlVenster = (html, { breedte = 820, hoogte = 1000, venster = null } = {}) => {
+  const win = venster || window.open("", "_blank", `width=${breedte},height=${hoogte}`);
+  if (!win) {
+    alert("Het venster werd geblokkeerd. Sta pop-ups toe voor deze app en probeer het opnieuw.");
+    return false;
+  }
+  win.document.open(); win.document.write(html); win.document.close(); win.focus();
+  return true;
+};
+const zestigDagenGeledenStr = () => { const d = new Date(); d.setDate(d.getDate() - 60); return lokaleDatum(d); };
 const fmt = (n) => new Intl.NumberFormat("nl-NL", { style: "currency", currency: "EUR" }).format(n || 0);
 const fmtDate = (d) => d ? new Date(d + "T00:00:00").toLocaleDateString("nl-NL", { day: "numeric", month: "short", year: "numeric" }) : "—";
 const uid = () => Math.random().toString(36).slice(2, 9);
@@ -197,8 +209,8 @@ const Toast = ({ msg, type = "success" }) => msg ? (
     position: "fixed", bottom: 90, left: "50%", transform: "translateX(-50%)",
     background: type === "error" ? "#ef4444" : "#22c55e",
     color: "#fff", borderRadius: 14, padding: "10px 22px",
-    fontSize: 14, fontWeight: 700, zIndex: 300,
-    boxShadow: "0 4px 24px rgba(0,0,0,0.5)", whiteSpace: "nowrap",
+    fontSize: 14, fontWeight: 700, zIndex: 300, textAlign: "center",
+    boxShadow: "0 4px 24px rgba(0,0,0,0.5)", width: "max-content", maxWidth: "calc(100vw - 32px)",
     animation: "fadeIn 0.2s ease",
   }}>{msg}</div>
 ) : null;
@@ -313,7 +325,7 @@ function Dashboard({ inkomsten, uitgaven, kleuren, afspraken, onNavigate }) {
   // Slimme stats
   const dezeBehandelingen = inkomsten.filter(x => { const d = new Date(x.datum); return d.getMonth() === mnd && d.getFullYear() === jaar; });
   const gemiddeld = dezeBehandelingen.length > 0 ? dezeInc / dezeBehandelingen.length : 0;
-  const zestigDagenGeleden = new Date(now - 60 * 24 * 60 * 60 * 1000).toISOString().slice(0,10);
+  const zestigDagenGeleden = zestigDagenGeledenStr();
   const actieveKlanten = new Set(inkomsten.filter(x => x.datum >= zestigDagenGeleden && x.klant).map(x => x.klant)).size;
   const besteMaxInc = Math.max(...Array.from({length:12},(_,i) => incVoorMaand(i, jaar)));
   const besteMaand = Array.from({length:12},(_,i) => ({ naam: MAAND_KORT[i], inc: incVoorMaand(i,jaar) })).find(m => m.inc === besteMaxInc);
@@ -322,10 +334,10 @@ function Dashboard({ inkomsten, uitgaven, kleuren, afspraken, onNavigate }) {
   const nuMinuten = now.getHours() * 60 + now.getMinutes();
   const vandaagAfspraken = (afspraken || []).filter(a => {
     if (a.datum !== TODAY || a.status === "geannuleerd") return false;
-    const [u, m] = a.tijdstip.split(":").map(Number);
-    const eindMinuten = (u * 60 + m) + (parseInt(a.duurMinuten) || 60);
+    const [u, m] = (a.tijdstip || "00:00").split(":").map(Number);
+    const eindMinuten = ((u || 0) * 60 + (m || 0)) + (parseInt(a.duurMinuten) || 60);
     return eindMinuten > nuMinuten;
-  }).sort((a,b) => a.tijdstip.localeCompare(b.tijdstip));
+  }).sort((a,b) => (a.tijdstip || "").localeCompare(b.tijdstip || ""));
 
   // BTW per kwartaal: wat moet er opzij, en wanneer moet de aangifte binnen zijn
   const btwVanKwartaal = (j, q) => {
@@ -606,9 +618,10 @@ function BonUpload({ onUploaded, datum, bedrag, type, uploading, setUploading, n
             fontSize: 13, fontFamily: "inherit", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
           {uploading ? "⏳ Uploaden..." : "📎 Foto of PDF kiezen"}
         </button>
-        <input ref={fileRef} type="file" accept="image/*,application/pdf" capture="environment"
+        {/* Geen capture-attribuut: dan biedt de telefoon camera, fotobibliotheek én bestanden (PDF) aan */}
+        <input ref={fileRef} type="file" accept="image/*,application/pdf"
           style={{ display: "none" }}
-          onChange={e => handleBestand(e.target.files?.[0])} />
+          onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; handleBestand(f); }} />
       </div>
     </div>
   );
@@ -837,7 +850,7 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
   const [confirmId, setConfirmId] = useState(null);
   const [search, setSearch] = useState("");
   const [uploading, setUploading] = useState(false);
-  const LEEG_UIT = { datum: TODAY, categorie: "", omschrijving: "", leverancier: "", betaalwijze: "", bedrag: "", bonPad: "", notitie: "", btwVerlegd: false, btwVerlegdPerc: 21, btwVerlegdType: "4b", btwTarief: 21 };
+  const LEEG_UIT = { datum: TODAY, categorie: "", omschrijving: "", leverancier: "", betaalwijze: "", bedrag: "", bonPad: "", notitie: "", btwVerlegd: false, btwVerlegdPerc: 21, btwVerlegdType: "4b", btwTarief: 21, eigenAuto: false };
   const [form, setForm] = useState(LEEG_UIT);
   const [btwModus, setBtwModus] = useState("excl");
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
@@ -845,7 +858,7 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
   // Op verzekeringen en bankkosten zit geen BTW (dus ook niets terug te vragen)
   const BTW_VRIJ = ["Verzekering", "Bankkosten Knab"];
   const kiesCategorie = (cat) => setForm(f => ({
-    ...f, categorie: cat,
+    ...f, categorie: cat, eigenAuto: cat === "Vervoer" ? f.eigenAuto : false,
     btwTarief: BTW_VRIJ.includes(cat) ? 0 : (f.btwTarief === 0 ? 21 : f.btwTarief),
   }));
 
@@ -873,7 +886,7 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
       leverancier: item.leverancier || "", betaalwijze: item.betaalwijze || "",
       bedrag: item.bedragExcl, bonPad: item.bonPad || "", notitie: item.notitie || "",
       btwVerlegd: item.btwVerlegd || false, btwVerlegdPerc: item.btwVerlegdPerc || 21,
-      btwVerlegdType: item.btwVerlegdType || "4b", btwTarief: tariefVan(item) });
+      btwVerlegdType: item.btwVerlegdType || "4b", btwTarief: tariefVan(item), eigenAuto: !!item.eigenAuto });
     setModal(true);
   };
 
@@ -892,7 +905,8 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
       leverancier: form.leverancier, betaalwijze: form.betaalwijze, bonPad: form.bonPad,
       notitie: form.notitie, btwVerlegd: form.btwVerlegd, btwVerlegdPerc: form.btwVerlegdPerc,
       btwVerlegdType: form.btwVerlegdType, btwVerlegdBedrag, bedragExcl, bedragIncl,
-      btwTarief: form.btwVerlegd ? 0 : Number(form.btwTarief) };
+      btwTarief: form.btwVerlegd ? 0 : Number(form.btwTarief),
+      eigenAuto: form.categorie === "Vervoer" && !!form.eigenAuto };
     if (editItem) { onEdit({ ...editItem, ...item }); }
     else { onAdd({ id: uid(), ...item }); }
     setModal(false); setEditItem(null); setForm(LEEG_UIT); setBtwModus("excl");
@@ -945,6 +959,7 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
                   )}
                   {item.bankVerifieerd && <Badge color="#60a5fa">🏦 {item.bankDatum ? fmtDate(item.bankDatum) : "Knab"}</Badge>}
                   {item.btwVerlegd && <Badge color="#f59e0b">🇧🇪 BTW verlegd {item.btwVerlegdPerc}%</Badge>}
+                  {item.eigenAuto && <Badge color="#94a3b8">🚗 eigen auto</Badge>}
                 </div>
                 {item.notitie && <div style={{ fontSize: 12, color: C.muted, marginTop: 6 }}>{item.notitie}</div>}
               </div>
@@ -969,6 +984,19 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
       <Modal open={modal} onClose={() => { setModal(false); setEditItem(null); }} title={editItem ? "Uitgave bewerken" : "Uitgave toevoegen"}>
         <Input label="Datum" type="date" value={form.datum} onChange={e => set("datum", e.target.value)} />
         <Select label="Categorie" value={form.categorie} onChange={e => kiesCategorie(e.target.value)} options={CATEGORIES} />
+        {form.categorie === "Vervoer" && (
+          <div style={{ marginTop: -6, marginBottom: 14, background: "rgba(255,255,255,0.05)", borderRadius: 12, padding: 12 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}>
+              <input type="checkbox" checked={!!form.eigenAuto} onChange={e => set("eigenAuto", e.target.checked)}
+                style={{ width: 18, height: 18, accentColor: C.purple, cursor: "pointer" }} />
+              <span style={{ fontSize: 13, color: "#fff", fontWeight: 600 }}>Kosten van mijn eigen auto (tanken, onderhoud, parkeren)</span>
+            </label>
+            <div style={{ fontSize: 11, color: C.muted, marginTop: 6, lineHeight: 1.5 }}>
+              Voor je eigen auto trek je € 0,23 per zakelijke km af (tabblad Kilometers). Deze kosten tellen dan niet
+              nog eens mee in de winst voor de inkomstenbelasting. Trein, bus of taxi: niet aanvinken.
+            </div>
+          </div>
+        )}
         <Input label="Omschrijving" value={form.omschrijving} onChange={e => set("omschrijving", e.target.value)} placeholder="Bijv. OPI gels besteld" />
         <Field label={`Bedrag ${btwModus === "incl" ? "incl." : "excl."} BTW (€)`}>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -1728,7 +1756,7 @@ function Planning({ afspraken, klanten, prijslijst, onAdd, onDelete, onEdit, onV
 
   const openDag = (datum) => { setPeildatum(new Date(datum)); setWeergave("dag"); };
 
-  const opDag = (str) => afspraken.filter(a => a.datum === str).sort((a, b) => a.tijdstip.localeCompare(b.tijdstip));
+  const opDag = (str) => afspraken.filter(a => a.datum === str).sort((a, b) => (a.tijdstip || "").localeCompare(b.tijdstip || ""));
 
   const periodeLabel = weergave === "maand"
     ? `${PLAN_MAANDEN[peildatum.getMonth()]} ${peildatum.getFullYear()}`
@@ -1741,11 +1769,11 @@ function Planning({ afspraken, klanten, prijslijst, onAdd, onDelete, onEdit, onV
 
   const printAfspraken = weergave === "maand"
     ? afspraken.filter(a => { const d = new Date(a.datum); return d.getMonth() === peildatum.getMonth() && d.getFullYear() === peildatum.getFullYear(); })
-        .sort((a, b) => a.datum.localeCompare(b.datum) || a.tijdstip.localeCompare(b.tijdstip))
+        .sort((a, b) => a.datum.localeCompare(b.datum) || (a.tijdstip || "").localeCompare(b.tijdstip || ""))
     : (() => {
         const s = dagStr(weekMaandag(peildatum)); const e = new Date(weekMaandag(peildatum)); e.setDate(e.getDate() + 6);
         return afspraken.filter(a => a.datum >= s && a.datum <= dagStr(e))
-          .sort((a, b) => a.datum.localeCompare(b.datum) || a.tijdstip.localeCompare(b.tijdstip));
+          .sort((a, b) => a.datum.localeCompare(b.datum) || (a.tijdstip || "").localeCompare(b.tijdstip || ""));
       })();
 
   const AfspraakKaart = ({ a }) => (
@@ -2003,10 +2031,7 @@ function Planning({ afspraken, klanten, prijslijst, onAdd, onDelete, onEdit, onV
       </div>
       <style>@media print{.no-print{display:none}}</style>
       </body></html>`;
-    const win = window.open('', '_blank', 'width=900,height=600');
-    win.document.write(html);
-    win.document.close();
-    win.focus();
+    openHtmlVenster(html, { breedte: 900, hoogte: 600 });
   };
 
   return (
@@ -2267,9 +2292,10 @@ function BTWOverzicht({ inkomsten, uitgaven, ibInst, onUpdateIbInst, ritten }) {
     const omzet = inkomsten
       .filter(x => new Date(x.datum).getFullYear() === jaar)
       .reduce((s, x) => s + (x.exclBtw || 0), 0);
-    const kosten = uitgaven
-      .filter(x => new Date(x.datum).getFullYear() === jaar)
-      .reduce((s, x) => s + (x.bedragExcl || 0), 0);
+    // Kosten van de eigen auto zitten al in de km-aftrek (€0,23/km) en tellen hier niet nog eens mee
+    const uitgavenJaar = uitgaven.filter(x => new Date(x.datum).getFullYear() === jaar);
+    const kosten = uitgavenJaar.filter(x => !x.eigenAuto).reduce((s, x) => s + (x.bedragExcl || 0), 0);
+    const eigenAutoKosten = uitgavenJaar.filter(x => x.eigenAuto).reduce((s, x) => s + (x.bedragExcl || 0), 0);
 
     // Zakelijke km-aftrek (€0,23/km forfaitair — dit vervangt werkelijke autokosten)
     const zakelijkeKm = (ritten || [])
@@ -2292,7 +2318,7 @@ function BTWOverzicht({ inkomsten, uitgaven, ibInst, onUpdateIbInst, ritten }) {
     const margTarief = marginaalTarief(salaris + belastbareWinst / 2);
     const zvwBijdrage = belastbareWinst * 0.0485;
 
-    return { omzet, kosten, kmAftrek, zakelijkeKm, brutoWinst, zelfstandigenaftrek, startersaftrek,
+    return { omzet, kosten, eigenAutoKosten, kmAftrek, zakelijkeKm, brutoWinst, zelfstandigenaftrek, startersaftrek,
       winstNaOndAftrek, mkbVrijstelling, belastbareWinst,
       belastingOpWinst, margTarief, zvwBijdrage, totaalExtra: belastingOpWinst + zvwBijdrage };
   })();
@@ -2370,9 +2396,14 @@ function BTWOverzicht({ inkomsten, uitgaven, ibInst, onUpdateIbInst, ritten }) {
                 <span style={{ fontSize: 13, fontWeight: 700, color }}>{val < 0 ? `- ${fmt(Math.abs(val))}` : fmt(val)}</span>
               </div>
             ))}
-            {ibBerekening.kmAftrek > 0 && (
+            {ibBerekening.eigenAutoKosten > 0 && (
               <div style={{ fontSize: 11, color: C.muted, marginTop: 4 }}>
-                💡 Forfaitaire km-aftrek. Zorg dat je geen werkelijke autokosten ook in uitgaven hebt staan.
+                🚗 {fmt(ibBerekening.eigenAutoKosten)} aan kosten van je eigen auto telt hier niet mee: die zitten al in de km-aftrek.
+              </div>
+            )}
+            {(ibBerekening.kmAftrek > 0 || ibBerekening.eigenAutoKosten > 0) && (
+              <div style={{ fontSize: 11, color: C.muted, marginTop: 4 }}>
+                💡 Tank- of autokosten bij Uitgaven? Kies categorie Vervoer en vink "eigen auto" aan, dan worden ze niet dubbel afgetrokken.
               </div>
             )}
           </Card>
@@ -2647,9 +2678,9 @@ const BRAND_CSS = `
 
 function genereerFactuurHtml(factuur, s) {
   const logoHtml = s?.logoBase64
-    ? `<img src="${s.logoBase64}" style="max-height:80px;max-width:240px;object-fit:contain;" />`
+    ? `<img src="${esc(s.logoBase64)}" style="max-height:80px;max-width:240px;object-fit:contain;" />`
     : `<div style="font-family:'Cormorant Garamond',serif;font-size:28px;font-weight:300;letter-spacing:2px;color:#2a1f1f">${esc(s?.naam || "Gewoon bij Isolde")}</div>`;
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Factuur ${factuur.nr}</title><style>
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Factuur ${esc(factuur.nr)}</title><style>
   ${BRAND_CSS}
   body{padding:48px;max-width:800px;margin:0 auto}
   .header{display:flex;justify-content:space-between;align-items:flex-start;padding-bottom:28px;margin-bottom:32px;border-bottom:1px solid #e8d5d0}
@@ -2675,7 +2706,7 @@ function genereerFactuurHtml(factuur, s) {
   </style></head><body>
   <div class="header">
     <div>${logoHtml}<div class="salon-info">${[s?.adres,`${s?.postcode||""} ${s?.stad||""}`.trim(),s?.kvk?`KVK ${s.kvk}`:"",s?.btwNummer?`BTW ${s.btwNummer}`:"",s?.email,s?.telefoon].filter(Boolean).map(esc).join("<br>")}</div></div>
-    <div><div class="factuur-label">FACTUUR</div><div class="factuur-meta">Nr. <strong>${factuur.nr}</strong><br>Datum <strong>${fmtDate(factuur.datum)}</strong><br>Vervaldatum <strong>${fmtDate(factuur.vervalDatum)}</strong></div></div>
+    <div><div class="factuur-label">FACTUUR</div><div class="factuur-meta">Nr. <strong>${esc(factuur.nr)}</strong><br>Datum <strong>${fmtDate(factuur.datum)}</strong><br>Vervaldatum <strong>${fmtDate(factuur.vervalDatum)}</strong></div></div>
   </div>
   <div class="roze-balk"></div>
   ${factuur.klant ? `<div class="klant-blok"><div class="klant-label">Factuur aan</div><div class="klant-naam">${esc(factuur.klant)}</div></div>` : ""}
@@ -2814,12 +2845,23 @@ function SalonInstellingen({ inst, onUpdate }) {
   useEffect(() => setForm(inst || {}), [inst]);
   const sf = (k, v) => setForm(f => ({ ...f, [k]: v }));
 
-  const handleLogo = (e) => {
+  // Het logo wordt in de gegevens bewaard en bij elke wijziging opnieuw meegestuurd: daarom verkleinen
+  // (max. 600 px, PNG zodat een transparante achtergrond blijft). Een telefoonfoto van 4 MB wordt zo ~100-300 kB.
+  const handleLogo = async (e) => {
     const bestand = e.target.files?.[0];
+    e.target.value = "";
     if (!bestand) return;
-    const reader = new FileReader();
-    reader.onload = ev => sf("logoBase64", ev.target.result);
-    reader.readAsDataURL(bestand);
+    try {
+      const bitmap = await createImageBitmap(bestand);
+      const schaal = Math.min(1, 600 / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(bitmap.width * schaal);
+      canvas.height = Math.round(bitmap.height * schaal);
+      canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      sf("logoBase64", canvas.toDataURL("image/png"));
+    } catch {
+      alert("Dit bestand kon niet als logo worden gebruikt. Kies een PNG- of JPG-afbeelding.");
+    }
   };
 
   return (
@@ -2899,16 +2941,23 @@ function NucInstellingen({ config, onUpdate }) {
     setTestStatus(null);
   };
 
+  // Controleert of de server bereikbaar is, of de API-key klopt (een niet-bestaand bestand opvragen:
+  // 404 = sleutel goed, 401 = sleutel fout) en wat de server zelf over zijn toestand meldt.
   const testVerbinding = async () => {
     setTestStatus("bezig");
+    const basis = config.serverUrl.replace(/\/$/, "");
     try {
-      const res = await fetch(`${config.serverUrl.replace(/\/$/, "")}/health`, {
-        headers: { "x-api-key": config.apiKey },
-        signal: AbortSignal.timeout(5000),
+      const health = await fetch(`${basis}/health`, { signal: AbortSignal.timeout(8000) });
+      const info = await health.json().catch(() => ({}));
+      const sleutel = await fetch(`${basis}/bestand/verbindingstest.txt`, {
+        headers: { "x-api-key": config.apiKey }, signal: AbortSignal.timeout(8000),
       });
-      setTestStatus(res.ok ? "ok" : "fout");
+      if (sleutel.status === 401) setTestStatus({ fout: "Server bereikbaar, maar de API-key klopt niet" });
+      else if (info.status === "fout") setTestStatus({ fout: (info.messages || []).join("; ") || "Server meldt een probleem" });
+      else if (info.status === "waarschuwing") setTestStatus({ let: (info.messages || []).join("; ") });
+      else setTestStatus("ok");
     } catch {
-      setTestStatus("fout");
+      setTestStatus({ fout: "Geen verbinding (staat de NUC aan?)" });
     }
   };
 
@@ -2941,7 +2990,8 @@ function NucInstellingen({ config, onUpdate }) {
                   {testStatus === "bezig" ? "⏳ Testen..." : "🔌 Test verbinding"}
                 </Btn>
                 {testStatus === "ok" && <span style={{ fontSize: 12, color: C.green, fontWeight: 700 }}>✓ Verbonden!</span>}
-                {testStatus === "fout" && <span style={{ fontSize: 12, color: C.red, fontWeight: 700 }}>✗ Geen verbinding</span>}
+                {testStatus?.let && <span style={{ fontSize: 12, color: C.orange, fontWeight: 700 }}>✓ Verbonden, let op: {testStatus.let}</span>}
+                {testStatus?.fout && <span style={{ fontSize: 12, color: C.red, fontWeight: 700 }}>✗ {testStatus.fout}</span>}
               </div>
             </>
           )}
@@ -3254,7 +3304,8 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
     const gebruikt = new Set();
     const res = [];
     bankmutaties.filter(m => !isVerwerkt(m)).forEach(m => {
-      const c = kandidaten(m).find(x => x.exact && !gebruikt.has(x.k.id));
+      // Alleen voorstellen bij hetzelfde bedrag én dicht bij de datum (anders koppelt €35 in januari aan €35 in juni)
+      const c = kandidaten(m).find(x => x.exact && x.afstand <= 14 * 86400000 && !gebruikt.has(x.k.id));
       if (c) { gebruikt.add(c.k.id); res.push({ m, k: c.k }); }
     });
     return res;
@@ -3495,6 +3546,16 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
 // DIPLOMAS & CURSUSSEN
 // ════════════════════════════════════════════════════════════════════════════
 const DIPLOMA_CATEGORIEEN = ["Diploma","Certificaat","Cursus","Opleiding","Workshop","Overig"];
+const isPdf = (pad) => /\.pdf$/i.test(pad || "");
+// Een PDF kan niet als <img> getoond worden: dan een knop die hem opent
+const PdfKnop = ({ url }) => (
+  <button type="button" onClick={() => window.open(url, "_blank")} style={{
+    display: "inline-flex", alignItems: "center", gap: 8, padding: "10px 14px", borderRadius: 10,
+    background: "rgba(255,255,255,0.07)", border: `1px solid ${C.border}`, color: "#fff",
+    cursor: "pointer", fontFamily: "inherit", fontSize: 13, fontWeight: 700 }}>
+    📄 Certificaat (PDF) openen
+  </button>
+);
 
 function Diplomas({ data, onAdd, onDelete, onEdit }) {
   const [modal, setModal] = useState(false);
@@ -3524,9 +3585,13 @@ function Diplomas({ data, onAdd, onDelete, onEdit }) {
     try {
       const pad = await uploadNaarNAS(bestand, "diplomas", form.datum, 0, form.naam, form.instelling);
       setForm(f => ({ ...f, fotoPad: pad }));
-      const reader = new FileReader();
-      reader.onload = e => setFotoPreview(e.target.result);
-      reader.readAsDataURL(bestand);
+      if (!isPdf(pad)) {
+        const reader = new FileReader();
+        reader.onload = e => setFotoPreview(e.target.result);
+        reader.readAsDataURL(bestand);
+      } else {
+        setFotoPreview(null);
+      }
     } catch (e) {
       alert("Upload mislukt: " + e.message);
     } finally {
@@ -3568,9 +3633,11 @@ function Diplomas({ data, onAdd, onDelete, onEdit }) {
                   {item.notities && <div style={{ fontSize: 12, color: C.muted, marginTop: 6 }}>{item.notities}</div>}
                   {fotoUrl && (
                     <div style={{ marginTop: 10 }}>
-                      <img src={fotoUrl} alt="oorkonde" onClick={() => window.open(fotoUrl, "_blank")}
-                        style={{ maxWidth: "100%", maxHeight: 180, borderRadius: 10, cursor: "pointer",
-                          objectFit: "contain", border: `1px solid ${C.border}` }} />
+                      {isPdf(item.fotoPad)
+                        ? <PdfKnop url={fotoUrl} />
+                        : <img src={fotoUrl} alt="oorkonde" onClick={() => window.open(fotoUrl, "_blank")}
+                            style={{ maxWidth: "100%", maxHeight: 180, borderRadius: 10, cursor: "pointer",
+                              objectFit: "contain", border: `1px solid ${C.border}` }} />}
                     </div>
                   )}
                 </div>
@@ -3642,9 +3709,11 @@ function Diplomas({ data, onAdd, onDelete, onEdit }) {
                 fontSize: 13, fontFamily: "inherit", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
               {uploading ? "⏳ Uploaden..." : form.fotoPad ? "📷 Andere foto kiezen" : "📷 Foto kiezen"}
             </button>
-            <input ref={fileRef} type="file" accept="image/*,application/pdf" capture="environment"
-              style={{ display: "none" }} onChange={e => handleFoto(e.target.files?.[0])} />
-            {(fotoPreview || (form.fotoPad && getBewijsstukUrl(form.fotoPad))) && (
+            <input ref={fileRef} type="file" accept="image/*,application/pdf"
+              style={{ display: "none" }} onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; handleFoto(f); }} />
+            {isPdf(form.fotoPad) && getBewijsstukUrl(form.fotoPad) ? (
+              <div style={{ marginTop: 10 }}><PdfKnop url={getBewijsstukUrl(form.fotoPad)} /></div>
+            ) : (fotoPreview || (form.fotoPad && getBewijsstukUrl(form.fotoPad))) && (
               <img src={fotoPreview || getBewijsstukUrl(form.fotoPad)} alt="preview"
                 style={{ marginTop: 10, maxWidth: "100%", maxHeight: 160, borderRadius: 10, objectFit: "contain" }} />
             )}
@@ -3775,15 +3844,22 @@ function Meer({ prijslijst, onUpdatePrijslijst, inkomsten, uitgaven, facturen, k
         : `Nagelsalon_AlleData.xlsx`;
 
       // Inkomsten
-      const incRows = [...incFiltered].sort((a, b) => new Date(a.datum) - new Date(b.datum)).map((x, i) => ({
+      const incSorted = [...incFiltered].sort((a, b) => new Date(a.datum) - new Date(b.datum));
+      const incRows = incSorted.map((x, i) => ({
         "#": i + 1, "Datum": x.datum, "Behandeling": x.behandeling, "Klant": x.klant || "",
         "Betaalwijze": x.betaalwijze || "", "Prijs incl. BTW": x.prijs,
         "BTW-bedrag": x.btw, "Excl. BTW": x.exclBtw,
         "Betaald/ontvangen op": x.bankDatum || "", "Bank omschrijving": x.bankOmschrijving || "",
         "Bank bedrag": x.bankBedrag || "",
+        "Bewijsstuk bekijken": x.bonPad ? "📎 Bekijk bon" : "",
+        "Bewijsstuk downloaden": x.bonPad ? "⬇ Download bon" : "",
       }));
       const wsInc = XLSX.utils.json_to_sheet(incRows.length ? incRows : [{}]);
-      if (incRows.length) { styleHeader(wsInc, Object.keys(incRows[0])); autoWidth(wsInc, incRows); }
+      if (incRows.length) {
+        styleHeader(wsInc, Object.keys(incRows[0])); autoWidth(wsInc, incRows);
+        voegLinksToe(wsInc, incRows, "Bewijsstuk bekijken", incSorted.map(x => getDeelbareBewijsstukUrl(x.bonPad)));
+        voegLinksToe(wsInc, incRows, "Bewijsstuk downloaden", incSorted.map(x => getDeelbareBewijsstukUrl(x.bonPad, true)));
+      }
       XLSX.utils.book_append_sheet(wb, wsInc, "Inkomsten");
 
       // Uitgaven
@@ -3795,6 +3871,7 @@ function Meer({ prijslijst, onUpdatePrijslijst, inkomsten, uitgaven, facturen, k
         "Notitie": x.notitie || "",
         "BTW verlegd": x.btwVerlegd ? `${x.btwVerlegdPerc}% (rubriek ${x.btwVerlegdType || "4b"})` : "",
         "BTW verlegd bedrag": x.btwVerlegd ? (x.btwVerlegdBedrag || 0) : "",
+        "Eigen auto (in km-vergoeding)": x.eigenAuto ? "Ja" : "",
         "Betaald/ontvangen op": x.bankDatum || "", "Bank omschrijving": x.bankOmschrijving || "",
         "Bank bedrag": x.bankBedrag || "",
         "Bewijsstuk bekijken": x.bonPad ? "📎 Bekijk bon" : "",
@@ -4074,7 +4151,7 @@ function Meer({ prijslijst, onUpdatePrijslijst, inkomsten, uitgaven, facturen, k
         </div>
         {nucConfig?.serverUrl && (nucConfig?.viewerKey || nucConfig?.apiKey) ? (
           <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.6, marginTop: 10 }}>
-            💡 In de tabbladen "Uitgaven" en "Facturen" staan klikbare links om
+            💡 In de tabbladen "Inkomsten", "Uitgaven" en "Facturen" staan klikbare links om
             bewijsstukken en facturen direct te bekijken of te downloaden —
             handig om in één keer naar de boekhouder te sturen.
           </div>
@@ -4159,6 +4236,7 @@ function TodoLijst({ todos, onAdd, onToggle, onDelete, onEdit }) {
   const [bewerkTekst, setBewerkTekst] = useState("");
   const [bewerkPrio, setBewerkPrio]   = useState("middel");
   const [filter, setFilter]           = useState("open"); // "open" | "gedaan" | "alles"
+  const [confirmId, setConfirmId]     = useState(null);
 
   const voegToe = () => {
     const t = nieuweTekst.trim();
@@ -4334,7 +4412,7 @@ function TodoLijst({ todos, onAdd, onToggle, onDelete, onEdit }) {
                     {!todo.gedaan && (
                       <Btn small variant="secondary" onClick={() => startBewerk(todo)}>✏️</Btn>
                     )}
-                    <Btn small variant="danger" onClick={() => onDelete(todo.id)}>🗑️</Btn>
+                    <Btn small variant="danger" onClick={() => setConfirmId(todo.id)}>🗑️</Btn>
                   </div>
                 </div>
               )}
@@ -4342,6 +4420,10 @@ function TodoLijst({ todos, onAdd, onToggle, onDelete, onEdit }) {
           );
         })
       )}
+
+      <ConfirmDialog open={!!confirmId} message="Deze taak wordt permanent verwijderd."
+        onCancel={() => setConfirmId(null)}
+        onConfirm={() => { onDelete(confirmId); setConfirmId(null); }} />
     </div>
   );
 }
@@ -4355,6 +4437,7 @@ function Bestellijst({ items, onAdd, onToggle, onDelete, onEdit }) {
   const [modal, setModal]     = useState(false);
   const [editItem, setEditItem] = useState(null);
   const [filter, setFilter]   = useState("open"); // "open" | "besteld" | "alles"
+  const [confirmId, setConfirmId] = useState(null);
   const sf = (k, v) => setForm(f => ({ ...f, [k]: v }));
 
   const openNieuw = () => { setEditItem(null); setForm(LEEG); setModal(true); };
@@ -4456,12 +4539,16 @@ function Bestellijst({ items, onAdd, onToggle, onDelete, onEdit }) {
               {/* Acties */}
               <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                 {!item.besteld && <Btn small variant="secondary" onClick={() => openEdit(item)}>✏️</Btn>}
-                <Btn small variant="danger" onClick={() => onDelete(item.id)}>🗑️</Btn>
+                <Btn small variant="danger" onClick={() => setConfirmId(item.id)}>🗑️</Btn>
               </div>
             </div>
           </Card>
         ))
       }
+
+      <ConfirmDialog open={!!confirmId} message="Dit product wordt van de bestellijst verwijderd."
+        onCancel={() => setConfirmId(null)}
+        onConfirm={() => { onDelete(confirmId); setConfirmId(null); }} />
 
       {/* Modal */}
       <Modal open={modal} onClose={() => setModal(false)} title={editItem ? "Product bewerken" : "Product toevoegen"}>
@@ -4748,76 +4835,95 @@ function Boekhouding({ email, onUitloggen }) {
   const dbRef = useRef({});
   const isSavingRef = useRef(false);
 
+  // ── Gegevens van de server in het scherm zetten ───────────────────────────
+  const pasToe = (db) => {
+    dbRef.current = db || {};
+    if (db.inkomsten) setInkomsten(db.inkomsten);
+    if (db.uitgaven) setUitgaven(db.uitgaven.map(u => u.categorie === "Materialen & producten" ? { ...u, categorie: "Inkoop producten" } : u));
+    if (db.klanten) setKlanten(db.klanten);
+    if (db.leveranciers) setLeveranciers(db.leveranciers);
+    if (db.prijslijst) setPrijslijst(db.prijslijst);
+    if (db.kleuren) setKleuren(db.kleuren);
+    if (db.afspraken) setAfspraken(db.afspraken);
+    if (db.nucConfig) { setNucConfigState(db.nucConfig); setNucConfig(db.nucConfig); }
+    if (db.salonInst) setSalonInst(s => ({ ...s, ...db.salonInst }));
+    if (db.facturen) setFacturen(db.facturen);
+    if (db.todos) setTodos(db.todos);
+    if (db.bestellijst) setBestellijst(db.bestellijst);
+    if (db.geblokkeerd) setGeblokkeerd(db.geblokkeerd);
+    if (db.ritten) setRitten(db.ritten);
+    if (db.diplomas) setDiplomas(db.diplomas);
+    if (db.bankmutaties) setBankmutaties(db.bankmutaties);
+    if (db.ibInst) setIbInstState(s => ({ ...IB_DEFAULTS, ...s, ...db.ibInst }));
+  };
+
   // ── Laad data + zet Realtime-abonnement op ────────────────────────────────
   useEffect(() => {
     (async () => {
-      const db = await loadAll();
-      dbRef.current = db || {};
-      if (db.inkomsten) setInkomsten(db.inkomsten);
-      if (db.uitgaven) setUitgaven(db.uitgaven.map(u => u.categorie === "Materialen & producten" ? { ...u, categorie: "Inkoop producten" } : u));
-      if (db.klanten) setKlanten(db.klanten);
-      if (db.leveranciers) setLeveranciers(db.leveranciers);
-      if (db.prijslijst) setPrijslijst(db.prijslijst);
-      if (db.kleuren) setKleuren(db.kleuren);
-      if (db.afspraken) setAfspraken(db.afspraken);
-      if (db.nucConfig) { setNucConfigState(db.nucConfig); setNucConfig(db.nucConfig); }
-      if (db.salonInst) setSalonInst(s => ({ ...s, ...db.salonInst }));
-      if (db.facturen) setFacturen(db.facturen);
-      if (db.todos) setTodos(db.todos);
-      if (db.bestellijst) setBestellijst(db.bestellijst);
-      if (db.geblokkeerd) setGeblokkeerd(db.geblokkeerd);
-      if (db.ritten) setRitten(db.ritten);
-      if (db.diplomas) setDiplomas(db.diplomas);
-      if (db.bankmutaties) setBankmutaties(db.bankmutaties);
-      if (db.ibInst) setIbInstState(s => ({ ...IB_DEFAULTS, ...s, ...db.ibInst }));
+      pasToe(await loadAll());
       setLoading(false);
     })();
 
-    const unsubscribe = subscribeToChanges((nieuweData) => {
+    const unsubscribe = subscribeToChanges((nieuweData, versie) => {
       if (isSavingRef.current) return;
-      dbRef.current = nieuweData;
-      if (nieuweData.inkomsten) setInkomsten(nieuweData.inkomsten);
-      if (nieuweData.uitgaven) setUitgaven(nieuweData.uitgaven.map(u => u.categorie === "Materialen & producten" ? { ...u, categorie: "Inkoop producten" } : u));
-      if (nieuweData.klanten) setKlanten(nieuweData.klanten);
-      if (nieuweData.leveranciers) setLeveranciers(nieuweData.leveranciers);
-      if (nieuweData.prijslijst) setPrijslijst(nieuweData.prijslijst);
-      if (nieuweData.kleuren) setKleuren(nieuweData.kleuren);
-      if (nieuweData.afspraken) setAfspraken(nieuweData.afspraken);
-      if (nieuweData.nucConfig) { setNucConfigState(nieuweData.nucConfig); setNucConfig(nieuweData.nucConfig); }
-      if (nieuweData.salonInst) setSalonInst(s => ({ ...s, ...nieuweData.salonInst }));
-      if (nieuweData.facturen) setFacturen(nieuweData.facturen);
-      if (nieuweData.todos) setTodos(nieuweData.todos);
-      if (nieuweData.bestellijst) setBestellijst(nieuweData.bestellijst);
-      if (nieuweData.geblokkeerd) setGeblokkeerd(nieuweData.geblokkeerd);
-      if (nieuweData.ritten) setRitten(nieuweData.ritten);
-      if (nieuweData.diplomas) setDiplomas(nieuweData.diplomas);
-      if (nieuweData.bankmutaties) setBankmutaties(nieuweData.bankmutaties);
-      if (nieuweData.ibInst) setIbInstState(s => ({ ...IB_DEFAULTS, ...s, ...nieuweData.ibInst }));
+      zetBekendeVersie(versie);
+      pasToe(nieuweData);
       showToast("🔄 Data bijgewerkt");
     });
 
-    return unsubscribe;
+    // Telefoon weer gepakt na een tijd op de achtergrond: eerst de nieuwste gegevens ophalen,
+    // want wijzigingen van andere apparaten kunnen in de tussentijd gemist zijn.
+    const ververs = async () => {
+      if (document.visibilityState !== "visible" || isSavingRef.current) return;
+      if (lokaleDatum() !== TODAY) return; // dan laadt de app zelf opnieuw (zie hieronder)
+      const vers = await loadAll({ alleenServer: true });
+      if (vers && !isSavingRef.current) pasToe(vers);
+    };
+    document.addEventListener("visibilitychange", ververs);
+
+    return () => { unsubscribe(); document.removeEventListener("visibilitychange", ververs); };
   }, []);
 
   // ── Persist helper ────────────────────────────────────────────────────────
   const persist = async (updates) => {
     setSyncStatus("saving");
     isSavingRef.current = true;
-    const next = { ...dbRef.current, ...updates };
-    dbRef.current = next;
+    dbRef.current = { ...dbRef.current, ...updates };
     try {
-      await saveAll(next);
+      await saveAll(() => dbRef.current);
       setSyncStatus("idle");
-    } catch {
-      setSyncStatus("error");
+    } catch (e) {
+      if (e?.conflict) {
+        // Niet overschrijven wat op een ander apparaat is ingevoerd: nieuwste gegevens laden
+        const vers = await loadAll({ alleenServer: true });
+        if (vers) {
+          pasToe(vers);
+          setSyncStatus("idle");
+          showToast("Er was intussen iets gewijzigd op een ander apparaat. De nieuwste gegevens zijn geladen: voer je laatste wijziging opnieuw in.", "error");
+        } else {
+          setSyncStatus("error");
+          showToast("Opslaan mislukt. Controleer je internetverbinding.", "error");
+        }
+      } else {
+        setSyncStatus("error");
+        showToast("Opslaan mislukt. Controleer je internetverbinding.", "error");
+      }
     } finally {
       setTimeout(() => { isSavingRef.current = false; }, 2000);
     }
   };
 
+  // Een foutmelding blijft langer staan en wordt niet direct overschreven door een "✓ opgeslagen"
+  // van dezelfde actie (de handlers tonen die na persist(), ook als het opslaan mislukte).
+  const foutTotRef = useRef(0);
+  const toastTimerRef = useRef(null);
   const showToast = (msg, type = "success") => {
+    if (type !== "error" && Date.now() < foutTotRef.current) return;
+    const duur = type === "error" ? 6000 : 2500;
+    if (type === "error") foutTotRef.current = Date.now() + duur;
     setToast({ msg, type });
-    setTimeout(() => setToast({ msg: "", type: "success" }), 2500);
+    clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast({ msg: "", type: "success" }), duur);
   };
 
   // ── CRUD ──────────────────────────────────────────────────────────────────
@@ -4949,11 +5055,7 @@ function Boekhouding({ email, onUitloggen }) {
     const updated = facturen.filter(x => x.id !== id);
     setFacturen(updated); await persist({ facturen: updated }); showToast("Factuur verwijderd");
   };
-  const downloadFactuur = (f) => {
-    const html = genereerFactuurHtml(f, salonInst);
-    const win = window.open("", "_blank", "width=820,height=1000");
-    win.document.write(html); win.document.close(); win.focus();
-  };
+  const downloadFactuur = (f, venster = null) => openHtmlVenster(genereerFactuurHtml(f, salonInst), { venster });
 
   const genereerFactuurNr = async () => {
     const jaar = new Date().getFullYear();
@@ -4972,11 +5074,6 @@ function Boekhouding({ email, onUitloggen }) {
     return label;
   };
 
-  const openPrintVenster = (html, breedte = 820) => {
-    const win = window.open("", "_blank", `width=${breedte},height=1000`);
-    win.document.write(html); win.document.close(); win.focus();
-  };
-
   const maakFactuur = async (item) => {
     const bestaand = (dbRef.current.facturen || []).find(f => f.inkomstId === item.id);
     if (bestaand) {
@@ -4984,6 +5081,9 @@ function Boekhouding({ email, onUitloggen }) {
       showToast(`Factuur ${bestaand.nr} bestond al`);
       return;
     }
+    // Venster nu al openen (direct na de tik); na het opslaan en de PDF zou de telefoon het blokkeren
+    const venster = window.open("", "_blank", "width=820,height=1000");
+    if (venster) venster.document.write('<p style="font-family:sans-serif;padding:24px;color:#888">Factuur wordt gemaakt…</p>');
     const nr = await genereerFactuurNr();
     const s = salonInst;
     const verval = new Date(item.datum);
@@ -5010,10 +5110,12 @@ function Boekhouding({ email, onUitloggen }) {
     setFacturen(lijst1);
     await persist({ facturen: lijst1 });
 
-    // HTML genereren
+    // HTML genereren en meteen tonen (de PDF op de NUC kan even duren)
     const html = genereerFactuurHtml(factuurObj, s);
+    openHtmlVenster(html, { venster });
+    showToast("✓ Factuur aangemaakt en opgeslagen");
 
-    // NAS: HTML → PDF via Puppeteer op de NUC
+    // NAS: HTML → PDF via Chrome/Edge op de NUC
     try {
       const { serverUrl, apiKey } = nucConfig || getNucConfig();
       if (serverUrl && apiKey) {
@@ -5035,17 +5137,13 @@ function Boekhouding({ email, onUitloggen }) {
         }
       }
     } catch (e) { console.warn("NAS PDF factuur:", e); }
-
-    const win = window.open("", "_blank", "width=820,height=1000");
-    win.document.write(html); win.document.close(); win.focus();
-    showToast("✓ Factuur aangemaakt en opgeslagen");
   };
 
   const maakVisitekaartje = () => {
     const s = salonInst;
     const logoHtml = s.logoBase64
-      ? `<img src="${s.logoBase64}" style="max-height:100px;max-width:280px;object-fit:contain;" />`
-      : `<div style="font-family:'Cormorant Garamond',serif;font-size:32px;font-weight:300;letter-spacing:3px;color:#2a1f1f">${s.naam||"Gewoon bij Isolde"}</div>`;
+      ? `<img src="${esc(s.logoBase64)}" style="max-height:100px;max-width:280px;object-fit:contain;" />`
+      : `<div style="font-family:'Cormorant Garamond',serif;font-size:32px;font-weight:300;letter-spacing:3px;color:#2a1f1f">${esc(s.naam||"Gewoon bij Isolde")}</div>`;
 
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Visitekaartje</title><style>
     ${BRAND_CSS}
@@ -5066,14 +5164,14 @@ function Boekhouding({ email, onUitloggen }) {
       <div class="kaart">
         <div class="kaart-top">
           ${logoHtml}
-          ${s.tagline ? `<div class="tagline">${s.tagline}</div>` : ""}
+          ${s.tagline ? `<div class="tagline">${esc(s.tagline)}</div>` : ""}
         </div>
         <div class="kaart-body">
-          ${s.adres ? `<div class="info-rij"><span class="info-icon">📍</span><span>${s.adres}, ${s.postcode||""} ${s.stad||""}</span></div>` : ""}
-          ${s.telefoon ? `<div class="info-rij"><span class="info-icon">📞</span><span>${s.telefoon}</span></div>` : ""}
-          ${s.email ? `<div class="info-rij"><span class="info-icon">✉️</span><span>${s.email}</span></div>` : ""}
-          ${s.website ? `<div class="info-rij"><span class="info-icon">🌐</span><span>${s.website}</span></div>` : ""}
-          ${s.instagram ? `<div class="info-rij"><span class="info-icon">📸</span><span>${s.instagram}</span></div>` : ""}
+          ${s.adres ? `<div class="info-rij"><span class="info-icon">📍</span><span>${esc(s.adres)}, ${esc(s.postcode)} ${esc(s.stad)}</span></div>` : ""}
+          ${s.telefoon ? `<div class="info-rij"><span class="info-icon">📞</span><span>${esc(s.telefoon)}</span></div>` : ""}
+          ${s.email ? `<div class="info-rij"><span class="info-icon">✉️</span><span>${esc(s.email)}</span></div>` : ""}
+          ${s.website ? `<div class="info-rij"><span class="info-icon">🌐</span><span>${esc(s.website)}</span></div>` : ""}
+          ${s.instagram ? `<div class="info-rij"><span class="info-icon">📸</span><span>${esc(s.instagram)}</span></div>` : ""}
         </div>
         <div class="kaart-bottom">
           <div class="kaart-bottom-tekst">Nails & More</div>
@@ -5082,8 +5180,7 @@ function Boekhouding({ email, onUitloggen }) {
       <button class="deel-btn" onclick="window.print()">🖨️ Afdrukken / Opslaan als PDF</button>
     </div>
     </body></html>`;
-    const win = window.open("", "_blank", "width=440,height=800");
-    win.document.write(html); win.document.close(); win.focus();
+    openHtmlVenster(html, { breedte: 440, hoogte: 800 });
   };
 
   const updateNucConfig = async (config) => {
@@ -5234,6 +5331,8 @@ function Boekhouding({ email, onUitloggen }) {
   };
 
   const voltooiAfspraak = async (afspraak) => {
+    // Niet twee keer een inkomen maken bij een dubbele tik
+    if ((dbRef.current.afspraken || []).find(a => a.id === afspraak.id)?.status === "voltooid") return;
     // Markeer als voltooid
     const bijgewerkt = { ...afspraak, status: "voltooid" };
     const updAfspraken = afspraken.map(a => a.id === afspraak.id ? bijgewerkt : a);
@@ -5251,7 +5350,7 @@ function Boekhouding({ email, onUitloggen }) {
 
   const restoreBackup = async (data) => {
     try {
-      await saveAll({ ...dbRef.current, ...data });
+      await saveAll({ ...dbRef.current, ...data }, { forceer: true });
     } catch {
       showToast("Terugzetten mislukt: kon niet opslaan", "error");
       return;

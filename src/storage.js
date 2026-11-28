@@ -1,5 +1,6 @@
-// v2.1
+// v3.0
 import { createClient } from "@supabase/supabase-js";
+import { maakOpslag } from "./opslag-kern.js";
 
 const SUPABASE_URL = "https://djueprzazwzwskdrqtgm.supabase.co";
 const SUPABASE_ANON_KEY =
@@ -7,48 +8,22 @@ const SUPABASE_ANON_KEY =
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-const TABLE = "boekhouding";
-const ROW_ID = 1;
+const lokaal = {
+  lees: () => { try { return JSON.parse(localStorage.getItem("nagelsalon_backup") || "{}"); } catch { return {}; } },
+  schrijf: (data) => { try { localStorage.setItem("nagelsalon_backup", JSON.stringify(data)); } catch {} },
+};
 
-export async function loadAll() {
-  const { data, error } = await supabase
-    .from(TABLE)
-    .select("data")
-    .eq("id", ROW_ID)
-    .single();
+export const { loadAll, saveAll, zetBekendeVersie } = maakOpslag(supabase, lokaal);
 
-  if (error) {
-    console.error("Supabase laden mislukt:", error);
-    try { return JSON.parse(localStorage.getItem("nagelsalon_backup") || "{}"); } catch { return {}; }
-  }
-
-  const result = data?.data || {};
-  try { localStorage.setItem("nagelsalon_backup", JSON.stringify(result)); } catch {}
-  return result;
-}
-
-export async function saveAll(appData) {
-  try { localStorage.setItem("nagelsalon_backup", JSON.stringify(appData)); } catch {}
-
-  const { error } = await supabase
-    .from(TABLE)
-    .upsert({ id: ROW_ID, data: appData, updated_at: new Date().toISOString() });
-
-  if (error) {
-    console.error("Supabase opslaan mislukt:", error);
-    throw error;
-  }
-}
-
-// Realtime-abonnement — callback(newData) bij update door ander apparaat.
+// Realtime-abonnement — callback(newData, versie) bij een wijziging door een ander apparaat.
 // Geeft een unsubscribe-functie terug.
 export function subscribeToChanges(callback) {
   const channel = supabase
     .channel("boekhouding_realtime")
     .on(
       "postgres_changes",
-      { event: "UPDATE", schema: "public", table: TABLE, filter: `id=eq.${ROW_ID}` },
-      (payload) => callback(payload.new?.data ?? {})
+      { event: "UPDATE", schema: "public", table: "boekhouding", filter: "id=eq.1" },
+      (payload) => callback(payload.new?.data ?? {}, payload.new?.updated_at ?? null)
     )
     .subscribe();
 

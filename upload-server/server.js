@@ -20,7 +20,7 @@ import sea from "node:sea";
 import { runBackup, laatsteBackup } from "./backup-core.js";
 import { TRAY_SCRIPT } from "./tray-script.js";
 
-const VERSIE = "2.1.0";
+const VERSIE = "2.1.1";
 const IS_EXE = sea.isSea();
 const BASE_DIR = IS_EXE ? path.dirname(process.execPath) : path.dirname(fileURLToPath(import.meta.url));
 
@@ -156,14 +156,31 @@ function startServer() {
     next();
   });
 
+  // ── Paden altijd binnen de uploadmap houden ────────────────────────────────
+  // De server hangt via Tailscale Funnel aan internet. Een pad als "../../IsoldeServer/.env" mag nooit
+  // buiten de uploadmap uitkomen: niet bij opvragen en niet bij opslaan.
+  const UPLOAD_BASIS = path.resolve(UPLOAD_MAP);
+  function binnenUploadMap(...delen) {
+    const vol = path.resolve(UPLOAD_BASIS, ...delen.map(d => String(d || "")));
+    const rel = path.relative(UPLOAD_BASIS, vol);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) throw Object.assign(new Error("Ongeldig pad"), { status: 400 });
+    return vol;
+  }
+  // Alleen een bestandsnaam, zonder mappen of tekens die Windows niet toestaat
+  const veiligeNaam = (n) => path.basename(String(n || "")).replace(/[<>:"|?*\u0000-\u001f]/g, "_") || "bestand";
+
   // ── Multer: bestanden opslaan per jaar/maand ───────────────────────────────
   const storage = multer.diskStorage({
     destination: (req, file, cb) => {
-      const volledigeMap = path.join(UPLOAD_MAP, req.body.pad || "");
-      fs.mkdirSync(volledigeMap, { recursive: true });
-      cb(null, volledigeMap);
+      try {
+        const volledigeMap = binnenUploadMap(req.body.pad);
+        fs.mkdirSync(volledigeMap, { recursive: true });
+        cb(null, volledigeMap);
+      } catch (e) {
+        cb(e);
+      }
     },
-    filename: (req, file, cb) => cb(null, req.body.bestandsnaam || file.originalname),
+    filename: (req, file, cb) => cb(null, veiligeNaam(req.body.bestandsnaam || file.originalname)),
   });
 
   const upload = multer({
@@ -175,9 +192,12 @@ function startServer() {
     },
   });
 
-  app.post("/upload", upload.single("bestand"), (req, res) => {
+  app.post("/upload", (req, res, next) => upload.single("bestand")(req, res, (err) => {
+    if (err) return res.status(err.status || 400).json({ error: err.message });
+    next();
+  }), (req, res) => {
     if (!req.file) return res.status(400).json({ error: "Geen bestand ontvangen" });
-    const relativePad = path.join(req.body.pad || "", req.file.filename).replace(/\\/g, "/");
+    const relativePad = path.relative(UPLOAD_BASIS, req.file.path).replace(/\\/g, "/");
     console.log(`Opgeslagen: ${relativePad}`);
     res.json({ pad: relativePad, ok: true });
   });
@@ -229,11 +249,13 @@ function startServer() {
     const { html, pad, bestandsnaam } = req.body;
     if (!html || !pad || !bestandsnaam) return res.status(400).json({ error: "Ontbrekende velden" });
 
-    const volledigeMap = path.join(UPLOAD_MAP, pad);
+    let volledigeMap, naam;
+    try { volledigeMap = binnenUploadMap(pad); naam = veiligeNaam(bestandsnaam); }
+    catch (e) { return res.status(400).json({ error: e.message }); }
     try { fs.mkdirSync(volledigeMap, { recursive: true }); } catch { /* fout volgt bij schrijven */ }
     try {
-      await maakPdf(html, path.join(volledigeMap, bestandsnaam));
-      const relativePad = path.join(pad, bestandsnaam).replace(/\\/g, "/");
+      await maakPdf(html, path.join(volledigeMap, naam));
+      const relativePad = path.relative(UPLOAD_BASIS, path.join(volledigeMap, naam)).replace(/\\/g, "/");
       console.log(`PDF opgeslagen: ${relativePad}`);
       res.json({ pad: relativePad, ok: true });
     } catch (e) {
@@ -244,8 +266,10 @@ function startServer() {
 
   // Bestand opvragen (?download=1 dwingt opslaan af)
   app.get("/bestand/*", (req, res) => {
-    const volledigPad = path.join(UPLOAD_MAP, req.params[0]);
-    if (!fs.existsSync(volledigPad)) return res.status(404).json({ error: "Niet gevonden" });
+    let volledigPad;
+    try { volledigPad = binnenUploadMap(req.params[0]); }
+    catch { return res.status(400).json({ error: "Ongeldig pad" }); }
+    if (!fs.existsSync(volledigPad) || !fs.statSync(volledigPad).isFile()) return res.status(404).json({ error: "Niet gevonden" });
     if (req.query.download) return res.download(volledigPad);
     res.sendFile(volledigPad);
   });
