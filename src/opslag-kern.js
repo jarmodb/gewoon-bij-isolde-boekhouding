@@ -12,6 +12,36 @@ const ROW_ID = 1;
 
 const tijd = (v) => (v ? new Date(v).getTime() : null);
 
+const gelijk = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const isLijstMetIds = (l) => Array.isArray(l) && l.every(x => x && typeof x === "object" && x.id != null);
+
+// Samenvoegen na een conflict: wat dit apparaat veranderde (basis -> mijn) toepassen op wat er nu op
+// de server staat. Lijsten met id's (uitgaven, leveranciers, afspraken...) per item: toegevoegd,
+// gewijzigd en verwijderd. Zo blijven wijzigingen van beide apparaten bewaard. Voor andere velden
+// (instellingen e.d.) wint de wijziging van dit apparaat, maar alleen als dit apparaat dat veld veranderde.
+export function voegSamen(basis = {}, mijn = {}, server = {}) {
+  const uit = { ...server };
+  for (const sleutel of Object.keys(mijn)) {
+    const b = basis[sleutel], m = mijn[sleutel], s = server[sleutel];
+    if (gelijk(b, m)) continue; // hier niets veranderd: server houden
+    if (isLijstMetIds(m) && (b === undefined || isLijstMetIds(b)) && (s === undefined || isLijstMetIds(s))) {
+      const basisPerId = new Map((b || []).map(x => [x.id, x]));
+      const mijnPerId = new Map(m.map(x => [x.id, x]));
+      const verwijderd = new Set([...basisPerId.keys()].filter(id => !mijnPerId.has(id)));
+      const gewijzigd = new Map(m.filter(x => !basisPerId.has(x.id) || !gelijk(basisPerId.get(x.id), x)).map(x => [x.id, x]));
+      const lijst = (s || []).filter(x => !verwijderd.has(x.id)).map(x => gewijzigd.get(x.id) || x);
+      const aanwezig = new Set(lijst.map(x => x.id));
+      for (const x of m) {
+        if (!basisPerId.has(x.id) && !aanwezig.has(x.id)) lijst.push(x); // nieuw op dit apparaat
+      }
+      uit[sleutel] = lijst;
+    } else {
+      uit[sleutel] = m;
+    }
+  }
+  return uit;
+}
+
 export function maakOpslag(client, lokaal) {
   let bekendeVersie;          // undefined = nog niet geladen, null = rij had geen versie
   let geladenVanServer = false;

@@ -1,6 +1,7 @@
-import { useState, useEffect, useRef, Component } from "react";
+import { useState, useEffect, useRef, Component, Fragment } from "react";
 import * as XLSX from "xlsx";
-import { loadAll, saveAll, subscribeToChanges, zetBekendeVersie, supabase } from "./storage.js";
+import { loadAll, saveAll, subscribeToChanges, supabase } from "./storage.js";
+import { voegSamen } from "./opslag-kern.js";
 import { uploadNaarNAS, getBewijsstukUrl, getDeelbareBewijsstukUrl, getNucConfig, setNucConfig } from "./webdav.js";
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -852,7 +853,9 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
   const [uploading, setUploading] = useState(false);
   const LEEG_UIT = { datum: TODAY, categorie: "", omschrijving: "", leverancier: "", betaalwijze: "", bedrag: "", bonPad: "", notitie: "", btwVerlegd: false, btwVerlegdPerc: 21, btwVerlegdType: "4b", btwTarief: 21, eigenAuto: false };
   const [form, setForm] = useState(LEEG_UIT);
-  const [btwModus, setBtwModus] = useState("excl");
+  // Op een bon staat bijna altijd het bedrag incl. BTW, dus daar beginnen we mee
+  const [btwModus, setBtwModus] = useState("incl");
+  const [kwartaal, setKwartaal] = useState("alle");
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
 
   // Op verzekeringen en bankkosten zit geen BTW (dus ook niets terug te vragen)
@@ -881,10 +884,10 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
 
   const openEdit = (item) => {
     setEditItem(item);
-    setBtwModus("excl");
+    setBtwModus("incl");
     setForm({ datum: item.datum, categorie: item.categorie, omschrijving: item.omschrijving || "",
       leverancier: item.leverancier || "", betaalwijze: item.betaalwijze || "",
-      bedrag: item.bedragExcl, bonPad: item.bonPad || "", notitie: item.notitie || "",
+      bedrag: item.btwVerlegd ? item.bedragExcl : item.bedragIncl, // verlegd: factuurbedrag = excl bonPad: item.bonPad || "", notitie: item.notitie || "",
       btwVerlegd: item.btwVerlegd || false, btwVerlegdPerc: item.btwVerlegdPerc || 21,
       btwVerlegdType: item.btwVerlegdType || "4b", btwTarief: tariefVan(item), eigenAuto: !!item.eigenAuto });
     setModal(true);
@@ -897,6 +900,10 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
       // EU-aankoop: leverancier rekent geen BTW — factuurprijs IS het excl. bedrag
       bedragExcl = parseFloat(form.bedrag) || 0;
       bedragIncl = bedragExcl; // geen BTW op de factuur
+    } else if (editItem && btwModus === "incl" && parseFloat(form.bedrag) === editItem.bedragIncl && !editItem.btwVerlegd
+      && Number(form.btwTarief) === tariefVan(editItem)) {
+      // Bedrag en tarief niet aangepast: bedragen precies laten zoals ze waren (geen afrondingsverschil)
+      ({ bedragExcl, bedragIncl } = editItem);
     } else {
       ({ bedragExcl, bedragIncl } = berekenUit(form.bedrag, btwModus));
     }
@@ -909,37 +916,84 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
       eigenAuto: form.categorie === "Vervoer" && !!form.eigenAuto };
     if (editItem) { onEdit({ ...editItem, ...item }); }
     else { onAdd({ id: uid(), ...item }); }
-    setModal(false); setEditItem(null); setForm(LEEG_UIT); setBtwModus("excl");
+    setModal(false); setEditItem(null); setForm(LEEG_UIT); setBtwModus("incl");
   };
+
+  // Kwartaal van een datum, bijv. "2026-4" (sorteert goed en is makkelijk te tonen)
+  const kwVan = (datum) => datum ? `${datum.slice(0, 4)}-${Math.floor((parseInt(datum.slice(5, 7)) - 1) / 3) + 1}` : "";
+  const kwNaam = (kw) => { const [j, q] = kw.split("-"); return `Q${q} ${j}`; };
+  const kwPeriode = (kw) => ["jan – mrt", "apr – jun", "jul – sep", "okt – dec"][Number(kw.split("-")[1]) - 1] || "";
+  const kwartalen = [...new Set(data.map(x => kwVan(x.datum)).filter(Boolean))].sort().reverse();
+  const btwVan = (x) => x.btwVerlegd ? 0 : (parseFloat(x.bedragIncl) || 0) - (parseFloat(x.bedragExcl) || 0);
 
   const filtered = [...data]
     .sort((a, b) => new Date(b.datum) - new Date(a.datum))
+    .filter(x => kwartaal === "alle" || kwVan(x.datum) === kwartaal)
     .filter(x => !search || x.categorie?.toLowerCase().includes(search.toLowerCase())
       || x.omschrijving?.toLowerCase().includes(search.toLowerCase())
       || x.leverancier?.toLowerCase().includes(search.toLowerCase()));
 
   const totaal = filtered.reduce((s, x) => s + (parseFloat(x.bedragIncl) || 0), 0);
+  const totaalBtw = filtered.reduce((s, x) => s + btwVan(x), 0);
+
+  // Per kwartaal: aantal, totaal incl. en BTW die je terugkrijgt
+  const perKwartaal = {};
+  for (const x of filtered) {
+    const kw = kwVan(x.datum);
+    const t = perKwartaal[kw] || (perKwartaal[kw] = { aantal: 0, incl: 0, excl: 0, btw: 0 });
+    t.aantal++; t.incl += parseFloat(x.bedragIncl) || 0; t.excl += parseFloat(x.bedragExcl) || 0; t.btw += btwVan(x);
+  }
 
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div style={{ fontSize: 20, fontWeight: 900, color: "#fff" }}>Uitgaven</div>
-        <Btn onClick={() => { setEditItem(null); setForm(LEEG_UIT); setModal(true); }} small>+ Toevoegen</Btn>
+        <Btn onClick={() => { setEditItem(null); setForm(LEEG_UIT); setBtwModus("incl"); setModal(true); }} small>+ Toevoegen</Btn>
       </div>
 
       {data.length > 0 && (
         <>
           <SearchBar value={search} onChange={setSearch} placeholder="Zoek op categorie, omschrijving..." />
+          {kwartalen.length > 0 && (
+            <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 4, marginBottom: 10 }}>
+              {["alle", ...kwartalen].map(kw => (
+                <button key={kw} type="button" onClick={() => setKwartaal(kw)} style={{
+                  flexShrink: 0, padding: "6px 12px", borderRadius: 10, fontSize: 12, fontWeight: 700,
+                  border: "none", cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
+                  background: kwartaal === kw ? `linear-gradient(135deg,${C.pink},${C.purple})` : "rgba(255,255,255,0.08)",
+                  color: kwartaal === kw ? "#fff" : C.muted,
+                }}>{kw === "alle" ? "Alles" : kwNaam(kw)}</button>
+              ))}
+            </div>
+          )}
           <div style={{ fontSize: 13, color: C.muted, marginBottom: 12 }}>
             {filtered.length} uitgave{filtered.length !== 1 ? "n" : ""} · totaal {fmt(totaal)}
+            {totaalBtw > 0 && <> · BTW terug {fmt(totaalBtw)}</>}
           </div>
         </>
       )}
 
       {filtered.length === 0
-        ? <EmptyState icon="🧾" text="Nog geen uitgaven geregistreerd" />
-        : filtered.map(item => (
-          <Card key={item.id}>
+        ? <EmptyState icon="🧾" text={data.length ? "Geen uitgaven gevonden" : "Nog geen uitgaven geregistreerd"} />
+        : filtered.map((item, i) => (
+          <Fragment key={item.id}>
+          {(i === 0 || kwVan(filtered[i - 1].datum) !== kwVan(item.datum)) && (() => {
+            const kw = kwVan(item.datum), t = perKwartaal[kw];
+            return (
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10,
+                margin: i === 0 ? "4px 2px 8px" : "18px 2px 8px", paddingBottom: 6, borderBottom: "1px solid rgba(255,255,255,0.1)" }}>
+                <div>
+                  <span style={{ fontSize: 15, fontWeight: 900, color: "#fff" }}>{kwNaam(kw)}</span>
+                  <span style={{ fontSize: 11, color: C.muted, marginLeft: 6 }}>{kwPeriode(kw)} · {t.aantal} uitgave{t.aantal !== 1 ? "n" : ""}</span>
+                </div>
+                <div style={{ textAlign: "right", flexShrink: 0 }}>
+                  <div style={{ fontSize: 14, fontWeight: 800, color: C.red }}>{fmt(t.incl)}</div>
+                  <div style={{ fontSize: 10, color: C.muted }}>excl. {fmt(t.excl)} · BTW {fmt(t.btw)}</div>
+                </div>
+              </div>
+            );
+          })()}
+          <Card>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
               <div style={{ flex: 1, minWidth: 0, marginRight: 10 }}>
                 <div style={{ fontSize: 15, fontWeight: 700, color: "#fff", marginBottom: 3 }}>
@@ -975,6 +1029,7 @@ function Uitgaven({ data, leveranciers, onAdd, onDelete, onEdit }) {
               </div>
             </div>
           </Card>
+          </Fragment>
         ))
       }
 
@@ -4834,10 +4889,15 @@ function Boekhouding({ email, onUitloggen }) {
 
   const dbRef = useRef({});
   const isSavingRef = useRef(false);
+  // Laatste stand die we van de server kenden (of zelf opsloegen): nodig om bij een conflict te zien
+  // wat dit apparaat sindsdien veranderde
+  const basisRef = useRef({});
 
   // ── Gegevens van de server in het scherm zetten ───────────────────────────
   const pasToe = (db) => {
-    dbRef.current = db || {};
+    db = db || {};
+    dbRef.current = db;
+    basisRef.current = db;
     if (db.inkomsten) setInkomsten(db.inkomsten);
     if (db.uitgaven) setUitgaven(db.uitgaven.map(u => u.categorie === "Materialen & producten" ? { ...u, categorie: "Inkoop producten" } : u));
     if (db.klanten) setKlanten(db.klanten);
@@ -4864,10 +4924,14 @@ function Boekhouding({ email, onUitloggen }) {
       setLoading(false);
     })();
 
-    const unsubscribe = subscribeToChanges((nieuweData, versie) => {
+    // Wijziging op een ander apparaat: de gegevens zelf ophalen. Het Realtime-bericht laat bij een grote
+    // boekhouding velden weg, dus daar vertrouwen we niet op.
+    const unsubscribe = subscribeToChanges(async () => {
       if (isSavingRef.current) return;
-      zetBekendeVersie(versie);
-      pasToe(nieuweData);
+      const vers = await loadAll({ alleenServer: true });
+      if (!vers || isSavingRef.current) return;
+      if (JSON.stringify(vers) === JSON.stringify(dbRef.current)) return; // eigen wijziging, niets nieuws
+      pasToe(vers);
       showToast("🔄 Data bijgewerkt");
     });
 
@@ -4889,15 +4953,33 @@ function Boekhouding({ email, onUitloggen }) {
     setSyncStatus("saving");
     isSavingRef.current = true;
     dbRef.current = { ...dbRef.current, ...updates };
+    const bewaar = async () => {
+      let opgeslagen;
+      await saveAll(() => (opgeslagen = dbRef.current));
+      basisRef.current = opgeslagen;
+    };
     try {
-      await saveAll(() => dbRef.current);
+      await bewaar();
       setSyncStatus("idle");
     } catch (e) {
       if (e?.conflict) {
-        // Niet overschrijven wat op een ander apparaat is ingevoerd: nieuwste gegevens laden
+        // Op een ander apparaat is intussen iets gewijzigd. Niets overschrijven: de nieuwste gegevens
+        // ophalen en de wijzigingen van dit apparaat daar bovenop zetten, dan opnieuw opslaan.
         const vers = await loadAll({ alleenServer: true });
+        let gelukt = false;
         if (vers) {
-          pasToe(vers);
+          const samen = voegSamen(basisRef.current, dbRef.current, vers);
+          pasToe(samen);
+          basisRef.current = vers;
+          try { await bewaar(); gelukt = true; } catch { /* hieronder gemeld */ }
+          if (!gelukt) {
+            const nieuwste = await loadAll({ alleenServer: true });
+            if (nieuwste) pasToe(nieuwste);
+          }
+        }
+        if (gelukt) {
+          setSyncStatus("idle");
+        } else if (vers) {
           setSyncStatus("idle");
           showToast("Er was intussen iets gewijzigd op een ander apparaat. De nieuwste gegevens zijn geladen: voer je laatste wijziging opnieuw in.", "error");
         } else {
@@ -4934,11 +5016,21 @@ function Boekhouding({ email, onUitloggen }) {
     showToast("✓ Inkomen opgeslagen");
   };
 
+  // Nieuwe leverancier bij een uitgave ingetypt: meteen ook in de leverancierslijst zetten
+  const leveranciersMet = (naam, categorie) => {
+    const n = (naam || "").trim();
+    const huidige = dbRef.current.leveranciers || leveranciers;
+    if (!n || huidige.some(l => (l.bedrijf || "").trim().toLowerCase() === n.toLowerCase())) return null;
+    return [...huidige, { id: uid(), bedrijf: n, contact: "", telefoon: "", email: "", categorie: categorie || "", notities: "" }];
+  };
+
   const addUitgave = async (item) => {
     const updated = [...uitgaven, item];
     setUitgaven(updated);
-    await persist({ uitgaven: updated });
-    showToast("✓ Uitgave opgeslagen");
+    const levs = leveranciersMet(item.leverancier, item.categorie);
+    if (levs) setLeveranciers(levs);
+    await persist({ uitgaven: updated, ...(levs ? { leveranciers: levs } : {}) });
+    showToast(levs ? `✓ Uitgave opgeslagen, ${item.leverancier.trim()} toegevoegd aan leveranciers` : "✓ Uitgave opgeslagen");
   };
 
   const addKlant = async (item) => {
@@ -4969,7 +5061,11 @@ function Boekhouding({ email, onUitloggen }) {
 
   const editUitgave = async (item) => {
     const updated = uitgaven.map(x => x.id === item.id ? item : x);
-    setUitgaven(updated); await persist({ uitgaven: updated }); showToast("✓ Uitgave bijgewerkt");
+    setUitgaven(updated);
+    const levs = leveranciersMet(item.leverancier, item.categorie);
+    if (levs) setLeveranciers(levs);
+    await persist({ uitgaven: updated, ...(levs ? { leveranciers: levs } : {}) });
+    showToast("✓ Uitgave bijgewerkt");
   };
 
   const editKlant = async (item) => {
