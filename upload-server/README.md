@@ -17,8 +17,26 @@ als hij ongevraagd uitvalt (na ~15 seconden); na "Server afsluiten" via het icoo
 Alleen dubbelklikken op `IsoldeServer.exe` start de server wel, maar installeert niets: dan start hij niet vanzelf
 na een herstart en moet er een `.env` naast de exe staan.
 
-**Bijwerken naar een nieuwe versie:** draai `installeer-nuc.bat` opnieuw met de nieuwe exe ernaast.
-De `.env` en het logboek blijven staan.
+**Bijwerken gaat vanzelf (vanaf versie 2.3.0).** De server kijkt 5 minuten na het opstarten en daarna elke
+nacht om 03:30 op GitHub of er een nieuwere versie is (release `server-vX.Y.Z`). Die wordt alleen geïnstalleerd
+als de digitale handtekening klopt. Daarna wisselt de server zichzelf om (een paar seconden onbereikbaar) en
+controleert of de nieuwe versie goed start; zo niet, dan zet hij binnen een minuut de oude versie terug en slaat
+hij die versie voortaan over. Alles staat in `IsoldeServer.log`. Uitzetten: `AUTO_UPDATE=uit` in `.env`.
+Een versie ouder dan 2.3.0 moet één keer met de hand worden bijgewerkt: draai `installeer-nuc.bat` opnieuw met de
+nieuwe exe ernaast (download `IsoldeServer.exe` bij de nieuwste release op
+https://github.com/jarmodb/gewoon-bij-isolde-boekhouding/releases). De `.env` en het logboek blijven staan.
+
+**Nieuwe versie uitbrengen** (op de computer met de code):
+1. Pas de code aan, verhoog `VERSIE` bovenin `server.js`, commit en push.
+2. `npm run publiceer` (in de map `upload-server`). Dit bouwt de exe, ondertekent hem en maakt de release
+   op GitHub (vraagt de GitHub CLI: `winget install GitHub.cli`, daarna `gh auth login`).
+   `npm run publiceer -- --droog` bouwt en ondertekent alleen, zonder iets te publiceren.
+
+De handtekening gebruikt een privésleutel in `%APPDATA%\IsoldeServer-ondertekening\prive-sleutel.pem`. Die staat
+niet in git en hoort daar ook nooit in. **Maak er een reservekopie van** (bijv. in je wachtwoordmanager): zonder die
+sleutel accepteert de NUC geen updates meer tot je een keer met de hand een exe met een nieuwe sleutel installeert
+(`npm run publiceer -- --nieuwe-sleutel`, nadat je de oude hebt verwijderd). Op een andere computer werken: zet
+de sleutel op dezelfde plek terug.
 
 Wat de exe zelf doet:
 - schrijft een logboek naar `IsoldeServer.log` naast de exe (max ~2 MB, daarna `.log.old`)
@@ -35,7 +53,7 @@ Wat de exe zelf doet:
 `GET /health` vereist geen sleutel en geeft JSON:
 
 ```json
-{"status":"ok","server":"Gewoon bij Isolde upload server","version":"2.1.0","uptimeSeconds":1234,
+{"status":"ok","server":"Gewoon bij Isolde upload server","version":"2.3.0","uptimeSeconds":1234,
  "uploadFolderWritable":true,"diskSpaceOk":true,"lastBackup":"2026-11-05T00:00:07.000Z","messages":[]}
 ```
 
@@ -46,7 +64,7 @@ Wat de exe zelf doet:
 | `fout` | 503 | uploadmap/NAS niet schrijfbaar, of minder dan 1 GB vrij (instelbaar met `MIN_VRIJE_RUIMTE_MB` in `.env`) |
 
 Het antwoord bevat nooit paden, bestandsnamen, namen of aantallen uploads. Het resultaat wordt 10 seconden
-bewaard en elke controle heeft een time-out van 3 seconden, zodat een hangende NAS de server niet blokkeert.
+bewaard en elke controle heeft een time-out van 10 seconden, zodat een hangende NAS de server niet blokkeert.
 Start en stop van de server staan met tijdstip in `IsoldeServer.log`.
 
 Een monitor die alleen op de HTTP-code let, ziet alleen `fout`. Gebruik een keyword-check op `"status":"ok"`

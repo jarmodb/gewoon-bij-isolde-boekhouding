@@ -1,10 +1,11 @@
 {
   "name": "isolde-upload-server",
-  "version": "2.0.0",
+  "version": "2.3.0",
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "bouw": "node bouw-exe.mjs"
+    "bouw": "node bouw-exe.mjs",
+    "publiceer": "node publiceer-server.mjs"
   },
   "dependencies": {
     "dotenv": "^16.4.5",

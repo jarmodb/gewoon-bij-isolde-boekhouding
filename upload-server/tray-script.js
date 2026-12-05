@@ -87,7 +87,7 @@ function Ververs {
   $detail = 'Server draait niet'
   $zonderVerbinding = $true
   try {
-    $r = Invoke-WebRequest -Uri ('http://127.0.0.1:' + $Port + '/health') -UseBasicParsing -TimeoutSec 3
+    $r = Invoke-WebRequest -Uri ('http://127.0.0.1:' + $Port + '/health') -UseBasicParsing -TimeoutSec 10
     $zonderVerbinding = $false
     $j = $r.Content | ConvertFrom-Json
     if ($j.status -eq 'ok') {
@@ -103,8 +103,19 @@ function Ververs {
     }
   }
 
+  # Geen antwoord, maar het proces draait nog: dan is de computer gewoon erg druk (bijv. Plex).
+  # Niet als offline melden en zeker niet herstarten.
+  $procesDraait = $false
+  if ($zonderVerbinding -and $ProcessName) {
+    $procesDraait = [bool](Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
+    if ($procesDraait) {
+      $toestand = 'oranje'; $tekst = 'Server reageert traag'
+      $detail = 'Computer is erg druk (bijv. Plex), de server draait wel'
+    }
+  }
+
   # Server automatisch herstarten als hij ongevraagd is uitgevallen (niet als hij bewust is afgesloten)
-  if ($zonderVerbinding) { $script:geenVerbinding++ } else { $script:geenVerbinding = 0 }
+  if ($zonderVerbinding -and -not $procesDraait) { $script:geenVerbinding++ } else { $script:geenVerbinding = 0 }
   $bewust = ($bewustMarker -and (Test-Path $bewustMarker))
   if ($script:geenVerbinding -ge 3 -and -not $bewust -and $ExePath -and (Test-Path $ExePath) -and
       ((Get-Date) - $script:laatsteStart).TotalSeconds -gt 30) {

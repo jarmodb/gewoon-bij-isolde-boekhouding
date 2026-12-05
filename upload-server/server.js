@@ -4,6 +4,7 @@
 //
 // Opties:
 //   --backup      één back-up maken en stoppen
+//   --update      bij het starten meteen op updates controleren (normaal na 5 min en elke nacht)
 //   --geen-tray   zonder taakbalkicoon starten
 //   --tray        taakbalkicoon ook starten bij `node server.js`
 
@@ -19,8 +20,9 @@ import dotenv from "dotenv";
 import sea from "node:sea";
 import { runBackup, laatsteBackup } from "./backup-core.js";
 import { TRAY_SCRIPT } from "./tray-script.js";
+import { maakUpdater } from "./updater.js";
 
-const VERSIE = "2.1.1";
+const VERSIE = "2.3.0";
 const IS_EXE = sea.isSea();
 const BASE_DIR = IS_EXE ? path.dirname(process.execPath) : path.dirname(fileURLToPath(import.meta.url));
 
@@ -92,26 +94,28 @@ function startServer() {
   // en elke controle heeft een time-out, zodat een hangende NAS de server niet blokkeert.
   const MIN_VRIJ_MB = Number(process.env.MIN_VRIJE_RUIMTE_MB) || 1024;
   const metTimeout = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("timeout")), ms))]);
+  // Ruime time-outs: als de NUC het druk heeft (Plex) kan de NAS trager antwoorden zonder dat er iets mis is
+  const CHECK_TIMEOUT = 10000;
   let gezondheidCache = { t: 0, data: null };
+  let gezondheidBezig = null;
 
   async function bepaalGezondheid() {
-    if (gezondheidCache.data && Date.now() - gezondheidCache.t < 10000) return gezondheidCache.data;
     const meldingen = [];
 
     let mapOk = true;
-    try { await metTimeout(fs.promises.access(UPLOAD_MAP, fs.constants.W_OK), 3000); } catch { mapOk = false; }
+    try { await metTimeout(fs.promises.access(UPLOAD_MAP, fs.constants.W_OK), CHECK_TIMEOUT); } catch { mapOk = false; }
     if (!mapOk) meldingen.push("Uploadmap niet bereikbaar of niet schrijfbaar (NAS offline?)");
 
     let ruimteOk = true;
     if (mapOk) {
       try {
-        const s = await metTimeout(fs.promises.statfs(UPLOAD_MAP), 3000);
+        const s = await metTimeout(fs.promises.statfs(UPLOAD_MAP), CHECK_TIMEOUT);
         if (s.bavail * s.bsize < MIN_VRIJ_MB * 1048576) { ruimteOk = false; meldingen.push("Schijf bijna vol"); }
       } catch { /* ruimte niet te bepalen: geen reden voor een fout */ }
     }
 
     let laatste = null;
-    try { laatste = await metTimeout(laatsteBackup(UPLOAD_MAP), 3000); } catch { /* onbekend */ }
+    try { laatste = await metTimeout(laatsteBackup(UPLOAD_MAP), CHECK_TIMEOUT); } catch { /* onbekend */ }
     const uurGeleden = laatste ? (Date.now() - laatste.getTime()) / 3600000 : null;
     const waarschuwingen = [];
     if (status.backupFout) waarschuwingen.push("Laatste back-up mislukt: " + status.backupFout);
@@ -137,9 +141,19 @@ function startServer() {
     return data;
   }
 
+  // Eén controle tegelijk; de rest wacht op dezelfde uitkomst
+  const ververs = () => {
+    if (!gezondheidBezig) gezondheidBezig = bepaalGezondheid().finally(() => { gezondheidBezig = null; });
+    return gezondheidBezig;
+  };
+
+  // /health antwoordt meteen met de laatste uitkomst en ververst die op de achtergrond.
+  // Zo blijft het antwoord snel, ook als de computer het druk heeft of de NAS traag reageert.
   app.get("/health", async (req, res) => {
-    const { code, body } = await bepaalGezondheid();
-    res.status(code).json(body);
+    let data = gezondheidCache.data;
+    if (!data) data = await ververs();
+    else if (Date.now() - gezondheidCache.t > 10000) ververs().catch(() => {});
+    res.status(data.code).json({ ...data.body, uptimeSeconds: Math.round((Date.now() - startTijd) / 1000) });
   });
 
   // API-key authenticatie (header voor uploads, query param voor bestandsweergave)
@@ -275,6 +289,11 @@ function startServer() {
   });
 
   // ── Start ──────────────────────────────────────────────────────────────────
+  // Iets hogere prioriteit dan normaal: de server doet bijna nooit iets, maar als Plex de processor
+  // volledig gebruikt moet een upload of controle toch snel antwoord krijgen. Kost Plex vrijwel niets.
+  try { os.setPriority(os.constants.priority.PRIORITY_ABOVE_NORMAL); }
+  catch (e) { console.warn("Prioriteit verhogen lukte niet:", e.message); }
+
   const server = app.listen(PORT, () => {
     console.log(`Gewoon bij Isolde upload server v${VERSIE} gestart — poort ${PORT}, map ${UPLOAD_MAP}`);
     if (API_KEY === "verander-dit-naar-een-geheim-wachtwoord") console.warn("API_KEY is nog niet ingesteld in .env!");
@@ -289,6 +308,25 @@ function startServer() {
     console.error("Serverfout:", e.message);
     process.exit(1);
   });
+
+  // ── Automatisch bijwerken via GitHub (alleen als exe; uit te zetten met AUTO_UPDATE=uit in .env) ──
+  if (IS_EXE && String(process.env.AUTO_UPDATE || "").toLowerCase() !== "uit") {
+    const stopServer = () => new Promise((klaar) => {
+      server.close(() => klaar());
+      server.closeIdleConnections?.();
+      // Lopende uploads krijgen even de tijd, daarna gaat alles dicht
+      setTimeout(() => { server.closeAllConnections?.(); }, 10000).unref();
+      setTimeout(klaar, 15000).unref();
+    });
+    const updater = maakUpdater({
+      huidigeVersie: VERSIE, baseDir: BASE_DIR, exePad: process.execPath, poort: PORT, stopServer,
+      apiUrl: process.env.UPDATE_BRON || undefined, // alleen voor testen; handtekening blijft verplicht
+    });
+    const eersteSec = Number(process.env.UPDATE_EERSTE_CONTROLE_SEC);
+    // Net na een update (of terugzetten) niet meteen weer zoeken: de vorige versie kijkt nog of deze goed start
+    const naUpdate = process.argv.includes("--na-update");
+    updater.plan({ eersteNaMs: (process.argv.includes("--update") ? 5 : naUpdate ? 1800 : eersteSec > 0 ? eersteSec : 300) * 1000 });
+  }
 
   // ── Nachtelijke back-up (00:00) + inhalen bij opstarten ────────────────────
   const doeBackup = async () => {
@@ -332,6 +370,31 @@ function startServer() {
   }, 2000);
 
   // ── Taakbalkicoon ──────────────────────────────────────────────────────────
+  // Na een automatische update kan het icoonscript veranderd zijn. Het geïnstalleerde icoon (eigen
+  // Windows-taak) gebruikt tray.ps1 naast de exe: die bijwerken en het icoon herstarten.
+  if (IS_EXE && process.platform === "win32") {
+    const taakScript = path.join(BASE_DIR, "tray.ps1");
+    try {
+      const gewenst = "﻿" + TRAY_SCRIPT;
+      if (fs.existsSync(taakScript) && fs.readFileSync(taakScript, "utf8") !== gewenst) {
+        fs.writeFileSync(taakScript, gewenst, "utf8");
+        console.log("Icoonscript bijgewerkt, taakbalkicoon wordt herstart.");
+        const ps = [
+          "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -like '*tray.ps1*' } |",
+          "  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+          "Start-Sleep -Seconds 1",
+          "try { Start-ScheduledTask -TaskName 'Isolde Server Icoon' -ErrorAction Stop } catch { Write-Output 'geen-taak' }",
+        ].join("\n");
+        execFile("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(ps, "utf16le").toString("base64")],
+          { windowsHide: true, timeout: 60000 }, (e, uit) => {
+            if (e) console.warn("Icoon herstarten mislukt:", e.message);
+            else if (String(uit).includes("geen-taak")) console.warn("Taak 'Isolde Server Icoon' niet gevonden; het icoon start via de server zelf.");
+          });
+      }
+    } catch (e) {
+      console.warn("Icoonscript bijwerken mislukt:", e.message);
+    }
+  }
   const wilTray = process.platform === "win32" && !process.argv.includes("--geen-tray") && (IS_EXE || process.argv.includes("--tray"));
   if (wilTray) {
     try {
