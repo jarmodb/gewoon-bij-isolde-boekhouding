@@ -14,7 +14,7 @@ export const ONDERDEEL = {
   prijslijst: "Prijslijst", kleuren: "Kleuren", afspraken: "Afspraken", nucConfig: "Server-instellingen",
   salonInst: "Salongegevens", facturen: "Facturen", todos: "Taken", bestellijst: "Bestellijst",
   geblokkeerd: "Geblokkeerde tijden", ritten: "Ritten", diplomas: "Diploma's", bankmutaties: "Bank",
-  ibInst: "Inkomstenbelasting-instellingen",
+  ibInst: "Inkomstenbelasting-instellingen", bankNamen: "Bekende betalers",
 };
 
 const gelijk = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
@@ -119,6 +119,7 @@ export function beschrijfItem(sleutel, x) {
     case "ritten": return delen(datum(x.datum), x.omschrijving || [x.van, x.naar].filter(Boolean).join(" → "), x.km && `${x.km} km`);
     case "klanten": return delen([x.voornaam, x.achternaam].filter(Boolean).join(" "), x.telefoon) || `#${x.id}`;
     case "leveranciers": return x.bedrijf || `#${x.id}`;
+    case "bankNamen": return `${x.betaler} → ${(x.namen || []).join(", ")}`;
     case "kleuren": return delen(x.merk, x.kleurnaam, x.kleurnummer) || `#${x.id}`;
     default: return x.naam || x.omschrijving || x.titel || x.tekst || x.behandeling || x.merk || `#${x.id}`;
   }

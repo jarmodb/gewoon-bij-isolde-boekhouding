@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, Component, Fragment } from "react";
 import * as XLSX from "xlsx";
 import { loadAll, saveAll, subscribeToChanges, supabase } from "./storage.js";
 import { voegSamen } from "./opslag-kern.js";
+import { betalerVan, bekendeNamen, naamScore, onthoud, dagenVerschil } from "./bank-namen.js";
 import { maakStap, voegStapToe, terugdraaien, verschillen, beschrijfItem, veldVerschillen, apparaatNaam, ONDERDEEL, NIET_BIJHOUDEN } from "./geschiedenis.js";
 import { uploadNaarNAS, getBewijsstukUrl, getDeelbareBewijsstukUrl, getNucConfig, setNucConfig } from "./webdav.js";
 
@@ -3196,7 +3197,7 @@ const stripBank = (x) => {
   return rest;
 };
 
-function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
+function Bank({ bankmutaties, inkomsten, uitgaven, bankNamen = [], onUpdate }) {
   const fileRef = useRef(null);
   const [filter, setFilter] = useState("open");
   const [actief, setActief] = useState(null);
@@ -3331,16 +3332,19 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
   const isVerwerkt = (m) => !!m.bestemming &&
     ((m.bestemming !== "inkomst" && m.bestemming !== "uitgave") || !!boekingVan(m));
 
+  // Volgorde: zelfde bedrag én passende naam, dan zelfde bedrag, dan passende naam, dan de rest; daarbinnen op datum.
+  // "Passende naam": eerder aan deze betaler gekoppeld (onthouden), of de namen lijken op elkaar.
   const kandidaten = (m) => {
     const veld = m.isBij ? "prijs" : "bedragIncl";
     return (m.isBij ? inkomsten : uitgaven)
       .filter(k => !k.bankVerifieerd)
-      .map(k => ({
-        k,
-        exact: Math.abs((parseFloat(k[veld]) || 0) - m.bedrag) < 0.02,
-        afstand: Math.abs(new Date(k.datum) - new Date(m.datum)),
-      }))
-      .sort((a, b) => (Number(b.exact) - Number(a.exact)) || (a.afstand - b.afstand));
+      .map(k => {
+        const exact = Math.abs((parseFloat(k[veld]) || 0) - m.bedrag) < 0.02;
+        const naam = naamScore(bankNamen, m, m.isBij ? k.klant : k.leverancier);
+        return { k, exact, naam, score: (exact ? 2 : 0) + (naam ? 1 : 0),
+          afstand: Math.abs(new Date(k.datum) - new Date(m.datum)) };
+      })
+      .sort((a, b) => (b.score - a.score) || (b.naam - a.naam) || (a.afstand - b.afstand));
   };
 
   const bankInfo = (m) => ({
@@ -3365,6 +3369,9 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
   const koppel = (m, boeking) => {
     const soort = m.isBij ? "inkomst" : "uitgave";
     const upd = { bankmutaties: bankmutaties.map(x => x.id === m.id ? { ...x, bestemming: soort, koppelId: boeking.id } : x) };
+    // Onthouden welke naam op het afschrift bij deze klant/leverancier hoort
+    const namen = onthoud(bankNamen, m, m.isBij ? boeking.klant : boeking.leverancier, uid);
+    if (namen) upd.bankNamen = namen;
     if (m.isBij) upd.inkomsten = inkomsten.map(x => x.id === boeking.id ? { ...x, ...bankInfo(m) } : x);
     else upd.uitgaven = uitgaven.map(x => x.id === boeking.id ? { ...x, ...bankInfo(m) } : x);
     onUpdate(upd);
@@ -3375,13 +3382,14 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
     const id = uid();
     const soort = m.isBij ? "inkomst" : "uitgave";
     const upd = { bankmutaties: bankmutaties.map(x => x.id === m.id ? { ...x, bestemming: soort, koppelId: id } : x) };
+    const bekend = bekendeNamen(bankNamen, m)[0];
     if (m.isBij) {
-      upd.inkomsten = [...inkomsten, { id, datum: m.datum, behandeling: m.omschrijving, klant: "",
+      upd.inkomsten = [...inkomsten, { id, datum: m.datum, behandeling: m.omschrijving, klant: bekend || "",
         betaalwijze: "Pin", bonPad: "", ...bankInfo(m), prijs: m.bedrag,
         btw: +(m.bedrag / 1.21 * 0.21).toFixed(2), exclBtw: +(m.bedrag / 1.21).toFixed(2) }];
     } else {
       upd.uitgaven = [...uitgaven, { id, datum: m.datum, categorie: "Overig", omschrijving: m.omschrijving,
-        leverancier: m.naam, betaalwijze: "Pin", bonPad: "", ...bankInfo(m),
+        leverancier: bekend || betalerVan(m), betaalwijze: "Pin", bonPad: "", ...bankInfo(m),
         bedragExcl: +(m.bedrag / 1.21).toFixed(2), bedragIncl: m.bedrag }];
     }
     onUpdate(upd);
@@ -3420,11 +3428,17 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
   const voorstellen = (() => {
     const gebruikt = new Set();
     const res = [];
-    bankmutaties.filter(m => !isVerwerkt(m)).forEach(m => {
-      // Alleen voorstellen bij hetzelfde bedrag én dicht bij de datum (anders koppelt €35 in januari aan €35 in juni)
-      const c = kandidaten(m).find(x => x.exact && x.afstand <= 14 * 86400000 && !gebruikt.has(x.k.id));
-      if (c) { gebruikt.add(c.k.id); res.push({ m, k: c.k }); }
-    });
+    const teDoen = bankmutaties.filter(m => !isVerwerkt(m));
+    const klaar = new Set();
+    // Alleen voorstellen bij hetzelfde bedrag én dicht bij de datum (anders koppelt €35 in januari aan €35 in juni).
+    // Eerst de mutaties waarbij ook de naam past, zodat die niet door een andere met hetzelfde bedrag worden weggekaapt.
+    for (const metNaam of [true, false]) {
+      teDoen.forEach(m => {
+        if (klaar.has(m.id)) return;
+        const c = kandidaten(m).find(x => x.exact && (!metNaam || x.naam) && x.afstand <= 14 * 86400000 && !gebruikt.has(x.k.id));
+        if (c) { gebruikt.add(c.k.id); klaar.add(m.id); res.push({ m, k: c.k }); }
+      });
+    }
     return res;
   })();
 
@@ -3491,7 +3505,7 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
 
       {voorstellen.length > 0 && (
         <Btn onClick={autoKoppel} fullWidth variant="secondary" style={{ marginBottom: 14 }}>
-          🔗 Automatisch koppelen ({voorstellen.length} voorstellen op bedrag)
+          🔗 Automatisch koppelen ({voorstellen.length} voorstellen op bedrag en datum)
         </Btn>
       )}
 
@@ -3577,7 +3591,12 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 14, fontWeight: 700, color: "#fff" }}>{m.omschrijving}</div>
-                    <div style={{ fontSize: 11, color: C.muted }}>{fmtDate(m.datum)} · {m.naam}</div>
+                    <div style={{ fontSize: 11, color: C.muted }}>{fmtDate(m.datum)} · {betalerVan(m)}</div>
+                    {bekendeNamen(bankNamen, m).length > 0 && (
+                      <div style={{ fontSize: 11, color: C.label, marginTop: 2 }}>
+                        Eerder gekoppeld aan: {bekendeNamen(bankNamen, m).join(", ")}
+                      </div>
+                    )}
                   </div>
                   <div style={{ fontSize: 16, fontWeight: 900, color: m.isBij ? C.green : C.red, flexShrink: 0 }}>
                     {m.isBij ? "+" : "−"}{fmt(m.bedrag)}
@@ -3606,20 +3625,25 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
                     style={{ ...inputStyle, fontSize: 13, marginBottom: 8 }} />
                   {kand.length === 0
                     ? <div style={{ fontSize: 12, color: C.muted, padding: "6px 0 12px" }}>Geen vrije boekingen gevonden</div>
-                    : kand.map(({ k, exact }) => (
+                    : kand.map(({ k, exact, naam }) => (
                       <div key={k.id} onClick={() => koppel(m, k)} style={{
                         padding: "8px 10px", borderRadius: 8, marginBottom: 4, cursor: "pointer",
-                        background: exact ? C.purple + "20" : "rgba(255,255,255,0.05)",
-                        border: `1px solid ${exact ? C.purple + "60" : "rgba(255,255,255,0.08)"}`,
+                        background: exact && naam ? C.green + "18" : exact ? C.purple + "20" : "rgba(255,255,255,0.05)",
+                        border: `1px solid ${exact && naam ? C.green + "60" : exact ? C.purple + "60" : "rgba(255,255,255,0.08)"}`,
                       }}>
                         <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
                           <div style={{ minWidth: 0 }}>
                             <div style={{ fontSize: 12, fontWeight: 700, color: "#fff" }}>
-                              {k.behandeling || k.omschrijving || k.categorie}{exact ? " ✓ zelfde bedrag" : ""}
+                              {k.behandeling || k.omschrijving || k.categorie}
                             </div>
                             <div style={{ fontSize: 11, color: C.muted }}>
-                              {fmtDate(k.datum)}{k.klant ? ` · ${k.klant}` : ""}{k.leverancier ? ` · ${k.leverancier}` : ""}
+                              {fmtDate(k.datum)} ({dagenVerschil(k.datum, m.datum)}){k.klant ? ` · ${k.klant}` : ""}{k.leverancier ? ` · ${k.leverancier}` : ""}
                             </div>
+                            {(exact || naam > 0) && (
+                              <div style={{ fontSize: 11, color: exact && naam ? C.green : C.label, fontWeight: 700, marginTop: 2 }}>
+                                {[exact && "✓ zelfde bedrag", naam === 2 && "✓ bekende betaler", naam === 1 && "✓ naam lijkt"].filter(Boolean).join("  ")}
+                              </div>
+                            )}
                           </div>
                           <span style={{ fontSize: 13, fontWeight: 800, color: m.isBij ? C.green : C.red }}>
                             {fmt(k.prijs || k.bedragIncl)}
@@ -5152,6 +5176,7 @@ function Boekhouding({ email, onUitloggen }) {
   const [diplomas, setDiplomas] = useState([]);
   const [bankmutaties, setBankmutaties] = useState([]);
   const [geschiedenis, setGeschiedenis] = useState([]);
+  const [bankNamen, setBankNamen] = useState([]);
   const IB_DEFAULTS = { salaris: "0", urencriterium: "ja", starter: "nee" };
   const [ibInst, setIbInstState] = useState(IB_DEFAULTS);
   const [salonInst, setSalonInst] = useState({
@@ -5192,6 +5217,7 @@ function Boekhouding({ email, onUitloggen }) {
     if (db.ritten) setRitten(db.ritten);
     if (db.diplomas) setDiplomas(db.diplomas);
     if (db.bankmutaties) setBankmutaties(db.bankmutaties);
+    if (db.bankNamen) setBankNamen(db.bankNamen);
     if (db.ibInst) setIbInstState(s => ({ ...IB_DEFAULTS, ...s, ...db.ibInst }));
   };
 
@@ -5641,8 +5667,9 @@ function Boekhouding({ email, onUitloggen }) {
   };
 
   // ── Bank ──────────────────────────────────────────────────────────────────
-  const updateBank = async ({ bankmutaties: bm, inkomsten: ink, uitgaven: uit }) => {
+  const updateBank = async ({ bankmutaties: bm, inkomsten: ink, uitgaven: uit, bankNamen: bn }) => {
     const upd = {};
+    if (bn) { setBankNamen(bn); upd.bankNamen = bn; }
     if (bm) { setBankmutaties(bm); upd.bankmutaties = bm; }
     if (ink) { setInkomsten(ink); upd.inkomsten = ink; }
     if (uit) { setUitgaven(uit); upd.uitgaven = uit; }
@@ -5827,7 +5854,7 @@ function Boekhouding({ email, onUitloggen }) {
     bestellen: <Bestellijst items={bestellijst} onAdd={addBestelling} onToggle={toggleBestelling} onDelete={deleteBestelling} onEdit={editBestelling} />,
     kilometers: <KilometerRegistratie ritten={ritten} onAdd={addRit} onDelete={deleteRit} onEdit={editRit} />,
     btw:       <BTWOverzicht inkomsten={inkomsten} uitgaven={uitgaven} ibInst={ibInst} onUpdateIbInst={updateIbInst} ritten={ritten} />,
-    bank:      <Bank bankmutaties={bankmutaties} inkomsten={inkomsten} uitgaven={uitgaven} onUpdate={updateBank} />,
+    bank:      <Bank bankmutaties={bankmutaties} inkomsten={inkomsten} uitgaven={uitgaven} bankNamen={bankNamen} onUpdate={updateBank} />,
     diplomas:  <Diplomas data={diplomas} onAdd={addDiploma} onEdit={editDiploma} onDelete={deleteDiploma} />,
     meer:      <Meer prijslijst={prijslijst} onUpdatePrijslijst={updatePrijslijst}
                   inkomsten={inkomsten} uitgaven={uitgaven} klanten={klanten}
