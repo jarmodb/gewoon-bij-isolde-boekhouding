@@ -130,7 +130,7 @@ const VELDNAAM = {
   betaalwijze: "betaalwijze", categorie: "categorie", omschrijving: "omschrijving", leverancier: "leverancier",
   bedragIncl: "bedrag incl.", bedragExcl: "bedrag excl.", btwTarief: "btw-tarief", btwVerlegd: "btw verlegd",
   bestemming: "ingedeeld als", koppelId: "koppeling", naam: "naam", tijdstip: "tijd", notities: "notities",
-  telefoon: "telefoon", email: "e-mail", bonPad: "bon", bankVerifieerd: "bank gecontroleerd",
+  telefoon: "telefoon", email: "e-mail", bonPad: "bon", bankVerifieerd: "bank gecontroleerd", bankNegeren: "niet via Knab",
   klantNaam: "klant", status: "status", voornaam: "voornaam", achternaam: "achternaam", bedrijf: "bedrijf",
   duurMinuten: "duur (min)", prijsIndicatie: "prijsindicatie",
 };

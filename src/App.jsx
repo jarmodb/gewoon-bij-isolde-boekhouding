@@ -32,7 +32,9 @@ const CATEGORIES = [
   "Vervoer","Overig",
 ];
 
-const BETAALWIJZE = ["Pin","Contant","Tikkie","Overschrijving","Cadeau"];
+const BETAALWIJZE = ["Pin","Contant","Tikkie","Overschrijving","Cadeau","Privérekening"];
+// Deze betaalwijzen lopen niet via de Knab-rekening, dus daar hoort geen bankmutatie bij
+const NIET_VIA_KNAB = ["Contant", "Cadeau", "Privérekening"];
 const KLEUR_TYPES = ["Gelvernis","Gewone lak","Acryl","Builder gel","Polygel","Top coat","Base coat","Overig"];
 const KLEUR_MERKEN = ["OPI","Essie","CND Shellac","Gelish","IBD","Orly","Sally Hansen","Depend","Kinetics","Morgan Taylor","Semilac","The Gel Bottle"];
 const BEOORDELINGEN = ["⭐⭐⭐⭐⭐ Uitstekend","⭐⭐⭐⭐ Goed","⭐⭐⭐ Matig","⭐⭐ Slecht","❌ Niet meer bestellen"];
@@ -3204,6 +3206,7 @@ function Bank({ bankmutaties, inkomsten, uitgaven, bankNamen = [], onUpdate }) {
   const [zoek, setZoek] = useState("");
   const [melding, setMelding] = useState("");
   const [toonZonderBank, setToonZonderBank] = useState(false);
+  const [toonGenegeerd, setToonGenegeerd] = useState(false);
 
   const parseRegel = (regel, sep) => {
     const cols = [];
@@ -3337,7 +3340,7 @@ function Bank({ bankmutaties, inkomsten, uitgaven, bankNamen = [], onUpdate }) {
   const kandidaten = (m) => {
     const veld = m.isBij ? "prijs" : "bedragIncl";
     return (m.isBij ? inkomsten : uitgaven)
-      .filter(k => !k.bankVerifieerd)
+      .filter(k => !k.bankVerifieerd && !k.bankNegeren)
       .map(k => {
         const exact = Math.abs((parseFloat(k[veld]) || 0) - m.bedrag) < 0.02;
         const naam = naamScore(bankNamen, m, m.isBij ? k.klant : k.leverancier);
@@ -3466,10 +3469,24 @@ function Bank({ bankmutaties, inkomsten, uitgaven, bankNamen = [], onUpdate }) {
     .slice().sort((a, b) => (b.datum || "").localeCompare(a.datum || ""));
 
   const zonderBank = (arr, veld) => arr
-    .filter(x => !x.bankVerifieerd && !["Contant", "Cadeau"].includes(x.betaalwijze) && (parseFloat(x[veld]) || 0) > 0)
+    .filter(x => !x.bankVerifieerd && !x.bankNegeren && !NIET_VIA_KNAB.includes(x.betaalwijze) && (parseFloat(x[veld]) || 0) > 0)
     .sort((a, b) => (b.datum || "").localeCompare(a.datum || ""));
   const incZonder = zonderBank(inkomsten, "prijs");
   const uitZonder = zonderBank(uitgaven, "bedragIncl");
+  const genegeerd = [...inkomsten.filter(x => x.bankNegeren).map(x => ["💰", x, "prijs"]),
+    ...uitgaven.filter(x => x.bankNegeren).map(x => ["🧾", x, "bedragIncl"])]
+    .sort((a, b) => (b[1].datum || "").localeCompare(a[1].datum || ""));
+
+  // Boeking hoeft niet bij een Knab-mutatie (bijv. betaald vanaf een andere rekening): uit de controle halen of terugzetten
+  const zetNegeren = (x, aan) => {
+    const pas = (arr) => arr.map(y => {
+      if (y.id !== x.id) return y;
+      if (aan) return { ...y, bankNegeren: true };
+      const { bankNegeren, ...rest } = y;
+      return rest;
+    });
+    onUpdate(inkomsten.some(y => y.id === x.id) ? { inkomsten: pas(inkomsten) } : { uitgaven: pas(uitgaven) });
+  };
 
   const m = bankmutaties.find(x => x.id === actief);
 
@@ -3551,7 +3568,8 @@ function Bank({ bankmutaties, inkomsten, uitgaven, bankNamen = [], onUpdate }) {
           <SectionTitle>Boekingen zonder bankmutatie</SectionTitle>
           <div style={{ fontSize: 13, color: C.muted, lineHeight: 1.7 }}>
             {incZonder.length} inkomsten en {uitZonder.length} uitgaven hebben nog geen bankmutatie
-            (contant en cadeau tellen niet mee).
+            (contant, cadeau en privérekening tellen niet mee). Is iets niet via de Knab betaald, bijvoorbeeld
+            vanaf je eigen rekening? Tik dan op <b>Negeren</b>.
           </div>
           {(incZonder.length + uitZonder.length) > 0 && (
             <button onClick={() => setToonZonderBank(!toonZonderBank)} style={{
@@ -3562,14 +3580,34 @@ function Bank({ bankmutaties, inkomsten, uitgaven, bankNamen = [], onUpdate }) {
           )}
           {toonZonderBank && [["💰", incZonder, "prijs"], ["🧾", uitZonder, "bedragIncl"]].flatMap(([icon, arr, veld]) =>
             arr.slice(0, 50).map(x => (
-              <div key={x.id} style={{ display: "flex", justifyContent: "space-between", gap: 10,
+              <div key={x.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10,
                 fontSize: 12, color: "#fff", padding: "6px 0", borderBottom: "1px solid rgba(255,255,255,0.06)" }}>
                 <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {icon} {fmtDate(x.datum)} · {x.behandeling || x.omschrijving || x.categorie}
+                  {icon} {fmtDate(x.datum)} · {x.behandeling || x.omschrijving || x.categorie}{x.leverancier ? ` · ${x.leverancier}` : x.klant ? ` · ${x.klant}` : ""}
                 </span>
                 <span style={{ color: C.muted }}>{fmt(x[veld])}</span>
+                <Btn small variant="secondary" style={{ padding: "4px 10px", fontSize: 11 }} onClick={() => zetNegeren(x, true)}>Negeren</Btn>
               </div>
             ))
+          )}
+          {genegeerd.length > 0 && (
+            <>
+              <button onClick={() => setToonGenegeerd(!toonGenegeerd)} style={{
+                marginTop: 12, background: "none", border: "none", color: C.muted, cursor: "pointer",
+                fontSize: 12, fontWeight: 700, fontFamily: "inherit", padding: 0, display: "block" }}>
+                {toonGenegeerd ? "▲" : "▼"} {genegeerd.length} genegeerd (niet via Knab)
+              </button>
+              {toonGenegeerd && genegeerd.map(([icon, x, veld]) => (
+                <div key={x.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10,
+                  fontSize: 12, color: C.muted, padding: "6px 0", borderBottom: "1px solid rgba(255,255,255,0.06)" }}>
+                  <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {icon} {fmtDate(x.datum)} · {x.behandeling || x.omschrijving || x.categorie}{x.leverancier ? ` · ${x.leverancier}` : x.klant ? ` · ${x.klant}` : ""}
+                  </span>
+                  <span>{fmt(x[veld])}</span>
+                  <Btn small variant="ghost" style={{ padding: "4px 8px", fontSize: 11 }} onClick={() => zetNegeren(x, false)}>↩ Terugzetten</Btn>
+                </div>
+              ))}
+            </>
           )}
         </Card>
       )}
