@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, Component, Fragment } from "react";
 import * as XLSX from "xlsx";
 import { loadAll, saveAll, subscribeToChanges, supabase } from "./storage.js";
 import { voegSamen } from "./opslag-kern.js";
+import { maakStap, voegStapToe, terugdraaien, verschillen, beschrijfItem, veldVerschillen, apparaatNaam, ONDERDEEL, NIET_BIJHOUDEN } from "./geschiedenis.js";
 import { uploadNaarNAS, getBewijsstukUrl, getDeelbareBewijsstukUrl, getNucConfig, setNucConfig } from "./webdav.js";
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -3857,7 +3858,203 @@ function Diplomas({ data, onAdd, onDelete, onEdit }) {
 // ════════════════════════════════════════════════════════════════════════════
 // MEER (instellingen + export)
 // ════════════════════════════════════════════════════════════════════════════
-function Meer({ prijslijst, onUpdatePrijslijst, inkomsten, uitgaven, facturen, klanten, leveranciers, kleuren, ritten, syncStatus, onRestoreBackup, nucConfig, onUpdateNucConfig, salonInst, onUpdateSalonInst, onMaakVisitekaartje, bankmutaties, email, onUitloggen, indeelbareTabs = [], tabVerborgen = [], onUpdateTabIndeling, onNavigate }) {
+// ════════════════════════════════════════════════════════════════════════════
+// GESCHIEDENIS (wat is er wanneer veranderd + terugdraaien)
+// ════════════════════════════════════════════════════════════════════════════
+const SOORT_STIJL = {
+  toegevoegd: { tekst: "Nieuw", kleur: C.green },
+  gewijzigd: { tekst: "Gewijzigd", kleur: C.orange },
+  verwijderd: { tekst: "Verwijderd", kleur: C.red },
+};
+const tijdTekst = (iso) => new Date(iso).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" });
+const dagTekst = (iso) => {
+  const d = new Date(iso);
+  const dag = (x) => x.toLocaleDateString("nl-NL");
+  const gister = new Date(); gister.setDate(gister.getDate() - 1);
+  if (dag(d) === dag(new Date())) return "Vandaag";
+  if (dag(d) === dag(gister)) return "Gisteren";
+  return d.toLocaleDateString("nl-NL", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+};
+const wijzigingTekst = (w) => w.geheel
+  ? (ONDERDEEL[w.sleutel] || w.sleutel)
+  : beschrijfItem(w.sleutel, w.na || w.voor);
+
+function WijzigingRegel({ w, open, terugLabel = "↩ Terugdraaien", onTerug }) {
+  const s = SOORT_STIJL[w.soort] || SOORT_STIJL.gewijzigd;
+  const velden = w.soort === "gewijzigd" && !w.geheel ? veldVerschillen(w.voor, w.na) : [];
+  return (
+    <div style={{ padding: "8px 0", borderTop: open ? "1px solid rgba(255,255,255,0.06)" : "none" }}>
+      <div style={{ display: "flex", gap: 8, alignItems: "baseline", flexWrap: "wrap" }}>
+        <Badge color={s.kleur}>{s.tekst}</Badge>
+        <span style={{ fontSize: 11, color: C.label, fontWeight: 700 }}>{ONDERDEEL[w.sleutel] || w.sleutel}</span>
+        <span style={{ fontSize: 13, color: "#fff", flex: "1 1 160px", minWidth: 0, overflowWrap: "anywhere" }}>{wijzigingTekst(w)}</span>
+      </div>
+      {open && velden.length > 0 && (
+        <div style={{ margin: "6px 0 0 4px", display: "grid", gap: 3 }}>
+          {velden.map(v => (
+            <div key={v.veld} style={{ fontSize: 12, color: C.muted, overflowWrap: "anywhere" }}>
+              <span style={{ color: C.label }}>{v.veld}:</span>{" "}
+              <span style={{ textDecoration: "line-through" }}>{v.voor}</span>{" → "}
+              <span style={{ color: "#fff" }}>{v.na}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {open && w.geheel && w.teGroot && (
+        <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>Te groot om in detail te bewaren.</div>
+      )}
+      {open && onTerug && !w.teGroot && (
+        <Btn small variant="secondary" style={{ marginTop: 8 }} onClick={e => { e.stopPropagation(); onTerug([w]); }}>{terugLabel}</Btn>
+      )}
+    </div>
+  );
+}
+
+function Geschiedenis({ geschiedenis = [], onTerugdraaien, huidigeData }) {
+  const [onderdeel, setOnderdeel] = useState("alle");
+  const [zoek, setZoek] = useState("");
+  const [open, setOpen] = useState(null);
+  const [aantal, setAantal] = useState(40);
+  const [backup, setBackup] = useState(null); // { wanneer, verschillen }
+
+  const stappen = [...geschiedenis].sort((a, b) => String(b.tijd).localeCompare(String(a.tijd)));
+  const onderdelen = [...new Set(stappen.flatMap(s => (s.wijzigingen || []).map(w => w.sleutel)))];
+  const q = zoek.trim().toLowerCase();
+  const pastBij = (w) => (onderdeel === "alle" || w.sleutel === onderdeel) &&
+    (!q || (wijzigingTekst(w) + " " + JSON.stringify([w.voor ?? null, w.na ?? null])).toLowerCase().includes(q));
+  const zichtbaar = stappen
+    .map(s => ({ ...s, getoond: (s.wijzigingen || []).filter(pastBij) }))
+    .filter(s => s.getoond.length || (!q && onderdeel === "alle" && !(s.wijzigingen || []).length));
+
+  const terug = async (wijzigingen, actie) => {
+    const wat = wijzigingen.length === 1 ? `"${wijzigingTekst(wijzigingen[0])}"` : `${wijzigingen.length} wijzigingen`;
+    if (!window.confirm(`${wat} terugdraaien?`)) return false;
+    const { gedaan, overgeslagen } = await onTerugdraaien(wijzigingen, actie);
+    if (overgeslagen.length) {
+      alert(`${gedaan} teruggedraaid. ${overgeslagen.length} niet, omdat:\n\n` +
+        overgeslagen.slice(0, 8).map(o => `• ${wijzigingTekst(o.w)}: ${o.reden}`).join("\n"));
+    }
+    return gedaan > 0;
+  };
+
+  const leesBackup = async (e) => {
+    const bestand = e.target.files?.[0];
+    e.target.value = "";
+    if (!bestand) return;
+    try {
+      const json = JSON.parse(await bestand.text());
+      const data = json && typeof json.data === "object" && json.data ? json.data : json;
+      if (!data || (!Array.isArray(data.inkomsten) && !Array.isArray(data.uitgaven))) throw new Error("Dit lijkt geen back-upbestand van deze app.");
+      const nu = huidigeData();
+      const sleutels = [...new Set([...Object.keys(data), ...Object.keys(nu)])].filter(k => !NIET_BIJHOUDEN.has(k) && ONDERDEEL[k]);
+      const lijst = sleutels.flatMap(k => verschillen(k, data[k], nu[k]));
+      setBackup({ wanneer: json.backup_datum ? new Date(json.backup_datum).toLocaleString("nl-NL") : bestand.name, verschillen: lijst });
+    } catch (err) {
+      alert("Kon de back-up niet lezen: " + err.message);
+    }
+  };
+
+  const chip = (id, label) => (
+    <button key={id} onClick={() => setOnderdeel(id)} style={{
+      padding: "6px 12px", borderRadius: 20, fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+      border: `1px solid ${onderdeel === id ? C.pink : "rgba(255,255,255,0.15)"}`,
+      background: onderdeel === id ? C.pink + "22" : "transparent", color: onderdeel === id ? C.pink : C.muted,
+    }}>{label}</button>
+  );
+
+  let vorigeDag = null;
+  return (
+    <div>
+      <input value={zoek} onChange={e => setZoek(e.target.value)} placeholder="Zoek op naam, bedrag, omschrijving…"
+        style={{ width: "100%", boxSizing: "border-box", padding: "11px 14px", borderRadius: 12, marginBottom: 10,
+          background: "rgba(255,255,255,0.07)", border: "1px solid rgba(255,255,255,0.15)", color: "#fff", fontSize: 14, fontFamily: "inherit" }} />
+      {onderdelen.length > 1 && (
+        <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 8, marginBottom: 6 }}>
+          {chip("alle", "Alles")}
+          {onderdelen.map(k => chip(k, ONDERDEEL[k] || k))}
+        </div>
+      )}
+
+      {!stappen.length && <EmptyState icon="🕘" text="Nog geen wijzigingen vastgelegd. Vanaf nu wordt elke wijziging hier bewaard." />}
+      {stappen.length > 0 && !zichtbaar.length && <EmptyState icon="🔍" text="Niets gevonden" />}
+
+      {zichtbaar.slice(0, aantal).map(s => {
+        const dag = dagTekst(s.tijd);
+        const kop = dag !== vorigeDag ? dag : null;
+        vorigeDag = dag;
+        const isOpen = open === s.id;
+        const toon = isOpen ? s.getoond : s.getoond.slice(0, 3);
+        return (
+          <Fragment key={s.id}>
+            {kop && <div style={{ fontSize: 12, fontWeight: 800, color: C.label, margin: "14px 0 6px", textTransform: "capitalize" }}>{kop}</div>}
+            <div onClick={() => setOpen(isOpen ? null : s.id)} style={{ background: isOpen ? "rgba(255,255,255,0.09)" : "rgba(255,255,255,0.05)",
+              border: `1px solid ${isOpen ? C.pink + "55" : "rgba(255,255,255,0.08)"}`, borderRadius: 14, padding: "10px 12px", marginBottom: 8, cursor: "pointer" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: C.muted, marginBottom: 2 }}>
+                <span>{tijdTekst(s.tijd)} · {s.apparaat === "computer" ? "💻" : "📱"} {s.apparaat}</span>
+                {s.actie && <span style={{ color: C.purple, fontWeight: 700 }}>{s.actie}</span>}
+              </div>
+              {!(s.wijzigingen || []).length && (
+                <div style={{ fontSize: 13, color: "#fff" }}>
+                  Grote wijziging ({s.aantal} onderdelen), niet in detail bewaard
+                </div>
+              )}
+              {toon.map((w, i) => (
+                <WijzigingRegel key={i} w={w} open={isOpen} onTerug={isOpen ? (l) => terug(l, "Teruggedraaid") : null} />
+              ))}
+              {!isOpen && s.getoond.length > 3 && (
+                <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>+ {s.getoond.length - 3} meer…</div>
+              )}
+              {isOpen && s.getoond.length > 1 && (
+                <Btn small variant="danger" style={{ marginTop: 10 }}
+                  onClick={e => { e.stopPropagation(); terug(s.getoond, "Teruggedraaid"); }}>
+                  ↩ Alle {s.getoond.length} terugdraaien
+                </Btn>
+              )}
+            </div>
+          </Fragment>
+        );
+      })}
+      {zichtbaar.length > aantal && (
+        <Btn fullWidth variant="ghost" onClick={() => setAantal(a => a + 40)}>Meer laden…</Btn>
+      )}
+
+      {/* Vergelijken met de nachtelijke back-up: ook voor wijzigingen van vóór de geschiedenis bestond */}
+      <div style={{ marginTop: 24, paddingTop: 16, borderTop: "1px solid rgba(255,255,255,0.1)" }}>
+        <SectionTitle>Vergelijk met back-up</SectionTitle>
+        <div style={{ fontSize: 13, color: C.muted, lineHeight: 1.6, marginBottom: 10 }}>
+          Kies een back-up uit <b>data-backups</b> op de NAS. Je ziet dan alles wat sinds die back-up anders is,
+          en kunt losse dingen terugzetten zoals ze toen waren. De rest blijft gewoon staan.
+        </div>
+        <label style={{ display: "block", background: "rgba(255,255,255,0.07)", border: "1.5px dashed rgba(255,255,255,0.2)",
+          borderRadius: 12, padding: 14, textAlign: "center", cursor: "pointer", fontSize: 13, color: C.muted }}>
+          <input type="file" accept=".json,application/json" style={{ display: "none" }} onChange={leesBackup} />
+          📂 Back-upbestand kiezen (.json)
+        </label>
+        {backup && (
+          <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 13, color: "#fff", marginBottom: 8 }}>
+              {backup.verschillen.length
+                ? <>Sinds <b>{backup.wanneer}</b> is dit veranderd ({backup.verschillen.length}):</>
+                : <>Geen verschillen met de back-up van <b>{backup.wanneer}</b>.</>}
+            </div>
+            {backup.verschillen.filter(pastBij).map((w, i) => (
+              <div key={i} style={{ background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.08)",
+                borderRadius: 14, padding: "4px 12px", marginBottom: 8 }}>
+                <WijzigingRegel w={w} open terugLabel="↩ Terugzetten zoals in back-up"
+                  onTerug={async (l) => {
+                    if (!(await terug(l, "Teruggezet uit back-up"))) return;
+                    setBackup(b => b && { ...b, verschillen: b.verschillen.filter(x => x !== w) });
+                  }} />
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Meer({ prijslijst, onUpdatePrijslijst, inkomsten, uitgaven, facturen, klanten, leveranciers, kleuren, ritten, syncStatus, onRestoreBackup, geschiedenis, onTerugdraaien, huidigeData, nucConfig, onUpdateNucConfig, salonInst, onUpdateSalonInst, onMaakVisitekaartje, bankmutaties, email, onUitloggen, indeelbareTabs = [], tabVerborgen = [], onUpdateTabIndeling, onNavigate }) {
   const [tabsBewerken, setTabsBewerken] = useState(false);
   const verschuifTab = (i, richting) => {
     const ids = indeelbareTabs.map(t => t.id);
@@ -3873,6 +4070,7 @@ function Meer({ prijslijst, onUpdatePrijslijst, inkomsten, uitgaven, facturen, k
   const [exporting, setExporting] = useState(false);
   const [exportModal, setExportModal] = useState(false);
   const [confirmVerwijder, setConfirmVerwijder] = useState(null);
+  const [toonGeschiedenis, setToonGeschiedenis] = useState(false);
   useEffect(() => setLocalPrijzen(prijslijst), [prijslijst]);
 
   const huidigJaar = new Date().getFullYear();
@@ -4278,6 +4476,19 @@ function Meer({ prijslijst, onUpdatePrijslijst, inkomsten, uitgaven, facturen, k
           </div>
         )}
       </Card>
+
+      {/* Geschiedenis */}
+      <Card>
+        <SectionTitle>Geschiedenis</SectionTitle>
+        <div style={{ fontSize: 13, color: C.muted, marginBottom: 14, lineHeight: 1.6 }}>
+          Zie wat er wanneer is toegevoegd, gewijzigd of verwijderd (laatste 90 dagen) en draai een vergissing terug.
+        </div>
+        <Btn fullWidth variant="secondary" onClick={() => setToonGeschiedenis(true)}>🕘 Geschiedenis bekijken</Btn>
+      </Card>
+      <Modal open={toonGeschiedenis} onClose={() => setToonGeschiedenis(false)} title="Geschiedenis">
+        <Geschiedenis geschiedenis={geschiedenis} onTerugdraaien={onTerugdraaien} huidigeData={huidigeData} />
+        <div style={{ height: 24 }} />
+      </Modal>
 
       {/* Backup terugzetten */}
       <Card>
@@ -4940,6 +5151,7 @@ function Boekhouding({ email, onUitloggen }) {
   const [ritten, setRitten] = useState([]);
   const [diplomas, setDiplomas] = useState([]);
   const [bankmutaties, setBankmutaties] = useState([]);
+  const [geschiedenis, setGeschiedenis] = useState([]);
   const IB_DEFAULTS = { salaris: "0", urencriterium: "ja", starter: "nee" };
   const [ibInst, setIbInstState] = useState(IB_DEFAULTS);
   const [salonInst, setSalonInst] = useState({
@@ -4959,6 +5171,11 @@ function Boekhouding({ email, onUitloggen }) {
     db = db || {};
     dbRef.current = db;
     basisRef.current = db;
+    toonInScherm(db);
+    setGeschiedenis(Array.isArray(db.geschiedenis) ? db.geschiedenis : []);
+  };
+  // Alleen het scherm bijwerken (de opgegeven onderdelen), zonder iets aan de bewaarde standen te doen
+  const toonInScherm = (db) => {
     if (db.inkomsten) setInkomsten(db.inkomsten);
     if (db.uitgaven) setUitgaven(db.uitgaven.map(u => u.categorie === "Materialen & producten" ? { ...u, categorie: "Inkoop producten" } : u));
     if (db.klanten) setKlanten(db.klanten);
@@ -5010,9 +5227,15 @@ function Boekhouding({ email, onUitloggen }) {
   }, []);
 
   // ── Persist helper ────────────────────────────────────────────────────────
-  const persist = async (updates) => {
+  const persist = async (updates, { actie = "" } = {}) => {
     setSyncStatus("saving");
     isSavingRef.current = true;
+    // Vastleggen wat er verandert (voor de geschiedenis in "Meer")
+    const stap = maakStap(dbRef.current, updates, { id: uid(), apparaat: apparaatNaam(), actie });
+    if (stap) {
+      updates = { ...updates, geschiedenis: voegStapToe(dbRef.current.geschiedenis, stap) };
+      setGeschiedenis(updates.geschiedenis);
+    }
     dbRef.current = { ...dbRef.current, ...updates };
     const bewaar = async () => {
       let opgeslagen;
@@ -5505,9 +5728,24 @@ function Boekhouding({ email, onUitloggen }) {
     showToast("✅ Afspraak voltooid + inkomen aangemaakt");
   };
 
+  // Wijzigingen ongedaan maken (uit de geschiedenis, of terug naar de stand van een back-up)
+  const draaiTerug = async (wijzigingen, actie) => {
+    const { updates, overgeslagen, gedaan } = terugdraaien(dbRef.current, wijzigingen);
+    if (gedaan) {
+      toonInScherm(updates);
+      await persist(updates, { actie });
+      showToast(`✓ ${gedaan === 1 ? "Teruggedraaid" : `${gedaan} wijzigingen teruggedraaid`}`);
+    }
+    return { gedaan, overgeslagen };
+  };
+
   const restoreBackup = async (data) => {
     try {
-      await saveAll({ ...dbRef.current, ...data }, { forceer: true });
+      // De geschiedenis van nu bewaren (met het terugzetten als nieuwe stap), niet die uit de back-up
+      const { geschiedenis: _oud, ...rest } = data;
+      const stap = maakStap(dbRef.current, rest, { id: uid(), apparaat: apparaatNaam(), actie: "Back-up teruggezet" });
+      const lijst = stap ? voegStapToe(dbRef.current.geschiedenis, stap) : (dbRef.current.geschiedenis || []);
+      await saveAll({ ...dbRef.current, ...rest, geschiedenis: lijst }, { forceer: true });
     } catch {
       showToast("Terugzetten mislukt: kon niet opslaan", "error");
       return;
@@ -5595,6 +5833,7 @@ function Boekhouding({ email, onUitloggen }) {
                   inkomsten={inkomsten} uitgaven={uitgaven} klanten={klanten}
                   leveranciers={leveranciers} kleuren={kleuren} ritten={ritten} facturen={facturen} syncStatus={syncStatus}
                   onRestoreBackup={restoreBackup}
+                  geschiedenis={geschiedenis} onTerugdraaien={draaiTerug} huidigeData={() => dbRef.current}
                   nucConfig={nucConfig} onUpdateNucConfig={updateNucConfig}
                   salonInst={salonInst} onUpdateSalonInst={updateSalonInst}
                   onMaakVisitekaartje={maakVisitekaartje}
