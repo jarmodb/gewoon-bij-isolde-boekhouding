@@ -3188,6 +3188,8 @@ const bestemmingLabel = (id) => {
   const b = BANK_BESTEMMINGEN.find(x => x.id === id);
   return b ? `${b.icon} ${b.label}` : "";
 };
+const isKnabPotje = (omschrijving) =>
+  /^(inkomstenverdeler transactie|btw sparen betaling)\b/i.test(String(omschrijving || "").trim());
 const stripBank = (x) => {
   const { bankVerifieerd, bankDatum, bankOmschrijving, bankBedrag, bankMutatieId, ...rest } = x;
   return rest;
@@ -3213,25 +3215,79 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
     return cols;
   };
 
+  // "04-12-2026", "2026-12-04" of "20261204" -> "2026-12-04"
+  const leesDatum = (ruw) => {
+    const t = String(ruw || "").trim();
+    let m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(t);
+    if (m) return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+    m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(t);
+    if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+    m = /^(\d{4})(\d{2})(\d{2})$/.exec(t);
+    if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+    return null;
+  };
+
+  // "1.234,56" / "13,76" / "45" / "-12.50" -> getal
+  const leesBedrag = (ruw) => {
+    const t = String(ruw || "").trim().replace(/\s|€/g, "");
+    if (t.includes(",")) return parseFloat(t.replace(/\./g, "").replace(",", ".")) || 0;
+    if (/^[-+]?\d+\.\d{1,2}$/.test(t)) return parseFloat(t) || 0;
+    return parseFloat(t.replace(/\./g, "")) || 0;
+  };
+
+  // Af of bij? Knab: "Afschrijvingen"/"Bijschrijvingen", ouder: "Af"/"Bij", soms "D"/"C" of "Debet"/"Credit"
+  const leesBij = (ruw, bedrag) => {
+    const t = String(ruw || "").trim().toLowerCase();
+    if (t.startsWith("bij") || t === "c" || t.startsWith("credit")) return true;
+    if (t.startsWith("af") || t === "d" || t.startsWith("debet")) return false;
+    return bedrag > 0;
+  };
+
   const parseCsv = (tekst) => {
-    const regels = tekst.replace(/\r/g, "").split("\n").filter(r => r.trim());
+    const regels = tekst.replace(/^﻿/, "").replace(/\r/g, "").split("\n").filter(r => r.trim());
     if (!regels.length) return [];
-    const sep = regels[0].includes(";") ? ";" : ",";
+    const sep = regels[0].includes(";") ? ";" : regels[0].includes("\t") ? "\t" : ",";
+    const kop = parseRegel(regels[0], sep).map(h => h.trim().toLowerCase());
+    const kolom = (...namen) => {
+      for (const n of namen) { const i = kop.indexOf(n); if (i >= 0) return i; }
+      return -1;
+    };
+
+    // Nieuwe Knab-export (en andere bestanden met een kopregel): kolommen op naam zoeken
+    const k = {
+      datum: kolom("transactiedatum", "datum", "boekdatum", "valutadatum"),
+      bedrag: kolom("bedrag", "bedrag (eur)"),
+      afBij: kolom("creditdebet", "af bij", "af/bij", "debet/credit"),
+      naam: kolom("tegenrekeninghouder", "naam tegenpartij", "naam / omschrijving", "naam"),
+      omschrijving: kolom("omschrijving", "mededelingen", "omschrijving-1"),
+    };
+    const metKop = k.datum >= 0 && k.bedrag >= 0;
+
     const lijst = [];
     for (let i = 1; i < regels.length; i++) {
-      const k = parseRegel(regels[i], sep);
-      if (k.length < 7) continue;
-      const [datumRaw, naam, , , , afBij, bedragRaw, , ...rest] = k;
-      const delen = datumRaw.trim().split("-");
-      if (delen.length !== 3) continue;
-      const [dag, mnd, jaar] = delen;
-      const datum = `${jaar}-${mnd.padStart(2, "0")}-${dag.padStart(2, "0")}`;
-      const bedrag = parseFloat(bedragRaw.trim().replace(/\./g, "").replace(",", ".")) || 0;
+      const c = parseRegel(regels[i], sep);
+      let datumRaw, naam, afBij, bedragRaw, mededelingen;
+      if (metKop) {
+        datumRaw = c[k.datum];
+        bedragRaw = c[k.bedrag];
+        afBij = k.afBij >= 0 ? c[k.afBij] : "";
+        naam = k.naam >= 0 ? c[k.naam] : "";
+        mededelingen = k.omschrijving >= 0 ? c[k.omschrijving] : "";
+      } else {
+        // Oude indeling: Datum;Naam;Rekening;Tegenrekening;Code;Af Bij;Bedrag;Mutatiesoort;Mededelingen...
+        if (c.length < 7) continue;
+        let rest;
+        [datumRaw, naam, , , , afBij, bedragRaw, , ...rest] = c;
+        mededelingen = rest.join(" ");
+      }
+      const datum = leesDatum(datumRaw);
+      if (!datum) continue;
+      const bedrag = leesBedrag(bedragRaw);
       if (bedrag === 0) continue;
-      const isBij = afBij.trim().toLowerCase() === "bij" || afBij.trim().toUpperCase() === "C";
-      const mededelingen = rest.join(" ").trim();
-      const omschrijving = (mededelingen || naam.trim()).replace(/\s+/g, " ").slice(0, 60);
-      lijst.push({ datum, naam: naam.trim(), bedrag: Math.abs(bedrag), isBij, omschrijving });
+      const isBij = leesBij(afBij, bedrag);
+      naam = String(naam || "").trim();
+      const omschrijving = (String(mededelingen || "").trim() || naam).replace(/\s+/g, " ").slice(0, 60);
+      lijst.push({ datum, naam, bedrag: Math.abs(bedrag), isBij, omschrijving });
     }
     return lijst;
   };
@@ -3252,10 +3308,15 @@ function Bank({ bankmutaties, inkomsten, uitgaven, onUpdate }) {
         teller[basis] = (teller[basis] || 0) + 1;
         const key = `${basis}#${teller[basis]}`;
         if (bestaand.has(key)) return;
-        nieuw.push({ id: uid(), key, ...t, bestemming: null, koppelId: null });
+        // Knab zet bij elke ontvangst automatisch geld apart in de eigen potjes (inkomstenverdeler / BTW sparen):
+        // dat is geen kosten maar sparen, dus meteen zo indelen
+        const bestemming = !t.isBij && isKnabPotje(t.omschrijving) ? "sparen" : null;
+        nieuw.push({ id: uid(), key, ...t, bestemming, koppelId: null });
       });
       if (nieuw.length) onUpdate({ bankmutaties: [...bankmutaties, ...nieuw] });
-      setMelding(`${nieuw.length} nieuwe mutaties toegevoegd, ${lijst.length - nieuw.length} stonden er al.`);
+      const auto = nieuw.filter(m => m.bestemming).length;
+      setMelding(`${nieuw.length} nieuwe mutaties toegevoegd, ${lijst.length - nieuw.length} stonden er al.` +
+        (auto ? ` ${auto} automatische Knab-overboekingen naar je potjes zijn al ingedeeld als "Overboeking sparen".` : ""));
       setFilter("open");
     };
     reader.readAsText(bestand, "UTF-8");
